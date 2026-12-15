@@ -482,7 +482,6 @@ export default function App() {
             </div>
             <div style={{ display: 'flex', gap: 6 }}>
               <button className="btn btn-ghost" style={{ flex: 1, justifyContent: 'center', padding: '4px 6px', fontSize: 11 }} onClick={refreshAll}><RefreshCw size={11} /> Sync</button>
-              <a className="btn btn-ghost" style={{ flex: 1, justifyContent: 'center', padding: '4px 6px', fontSize: 11 }} href="/metrics" target="_blank" rel="noreferrer"><Activity size={11} /> /metrics</a>
             </div>
             <button className="btn btn-ghost" style={{ width: '100%', justifyContent: 'center', padding: '5px 6px', fontSize: 11, color: 'var(--error)' }} onClick={signOut}>
               <LogOut size={11} /> Sign Out

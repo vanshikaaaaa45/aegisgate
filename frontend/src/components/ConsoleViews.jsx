@@ -955,7 +955,7 @@ export function TeamSettingsView({ health }) {
   const [retDays, setRetDays] = useState(30);
   const [retMsg, setRetMsg] = useState('');
 
-  React.useEffect(() => {
+  useEffect(() => {
     fetch('/api/workspace/retention', { credentials: 'include' })
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => {
