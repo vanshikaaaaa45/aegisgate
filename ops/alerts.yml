@@ -1,0 +1,45 @@
+groups:
+  - name: aegisgate-gateway
+    rules:
+      - alert: AegisGateBackendDown
+        expr: up{job="aegisgate-backend"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "AegisGate backend scrape target is down"
+
+      - alert: AegisGateHighProviderErrorRate
+        expr: |
+          sum(rate(aegisgate_provider_errors_total[5m]))
+          /
+          clamp_min(sum(rate(aegisgate_requests_total[5m])), 0.001) > 0.10
+        for: 3m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Upstream provider error rate exceeds 10% over 5m"
+
+      - alert: AegisGateHighP95Latency
+        expr: histogram_quantile(0.95, sum(rate(aegisgate_request_latency_ms_bucket[5m])) by (le)) > 5000
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Gateway p95 latency exceeds 5000ms"
+
+      - alert: AegisGateBudgetRejectionsSpike
+        expr: increase(aegisgate_budget_rejections_total[15m]) > 20
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Elevated tenant budget rejections in the last 15m"
+
+      - alert: AegisGateCircuitOpen
+        expr: max by (provider, model) (aegisgate_circuit_state) == 1
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Provider circuit breaker is OPEN for {{ $labels.provider }}/{{ $labels.model }}"

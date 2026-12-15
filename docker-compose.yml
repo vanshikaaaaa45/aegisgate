@@ -1,0 +1,93 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: aegisgate-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-aegis}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-aegis_dev_pass}
+      POSTGRES_DB: ${POSTGRES_DB:-aegisgate}
+    volumes:
+      - aegis_pgdata:/var/lib/postgresql/data
+      - ./backend/migrations/001_schema.sql:/docker-entrypoint-initdb.d/001_schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-aegis} -d ${POSTGRES_DB:-aegisgate}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - aegis-internal
+
+  redis:
+    image: redis:7-alpine
+    container_name: aegisgate-redis
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - aegis_redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - aegis-internal
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: aegisgate-backend
+    environment:
+      PORT: 8002
+      APP_ENV: ${APP_ENV:-development}
+      JWT_SECRET: ${JWT_SECRET:-aegisgate-dev-jwt-secret-change-in-prod}
+      CREDENTIAL_ENCRYPTION_KEY: ${CREDENTIAL_ENCRYPTION_KEY:-aegisgate-dev-credential-encryption-key}
+      CACHE_SIMILARITY_ENABLED: ${CACHE_SIMILARITY_ENABLED:-false}
+      ALLOW_DEV_MOCK_MODE: ${ALLOW_DEV_MOCK_MODE:-false}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5174,http://127.0.0.1:5174}
+      METRICS_TOKEN: ${METRICS_TOKEN:-}
+      RATE_LIMIT_FAIL_OPEN: ${RATE_LIMIT_FAIL_OPEN:-true}
+      TRUSTED_PROXIES: ${TRUSTED_PROXIES:-127.0.0.1/32,::1/128,172.16.0.0/12,10.0.0.0/8}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-aegis}:${POSTGRES_PASSWORD:-aegis_dev_pass}@postgres:5432/${POSTGRES_DB:-aegisgate}
+      REDIS_URL: redis://redis:6379
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+      DEFAULT_PRIMARY_MODEL: ${DEFAULT_PRIMARY_MODEL:-openai/gpt-oss-120b}
+      DEFAULT_FAST_MODEL: ${DEFAULT_FAST_MODEL:-openai/gpt-oss-20b}
+      CIRCUIT_FAILURE_THRESHOLD: ${CIRCUIT_FAILURE_THRESHOLD:-3}
+      CIRCUIT_RECOVERY_SECONDS: ${CIRCUIT_RECOVERY_SECONDS:-30}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8002/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    networks:
+      - aegis-internal
+      - aegis-net
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: aegisgate-frontend
+    depends_on:
+      backend:
+        condition: service_healthy
+    networks:
+      - aegis-net
+
+volumes:
+  aegis_pgdata:
+  aegis_redisdata:
+
+networks:
+  aegis-internal:
+    driver: bridge
+    internal: true
+  aegis-net:
+    driver: bridge

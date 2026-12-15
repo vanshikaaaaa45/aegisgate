@@ -1,0 +1,18 @@
+# Development port mappings (loaded automatically by `docker compose up`,
+# and NOT loaded when `-f docker-compose.yml -f docker-compose.prod.yml` is used).
+services:
+  postgres:
+    ports:
+      - "5434:5432"
+
+  redis:
+    ports:
+      - "6381:6379"
+
+  backend:
+    ports:
+      - "8002:8002"
+
+  frontend:
+    ports:
+      - "5174:8080"
