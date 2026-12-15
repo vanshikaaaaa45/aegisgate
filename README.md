@@ -77,11 +77,11 @@ curl -s localhost:8002/api/tenants -H "Authorization: Bearer $TOKEN" -H 'Content
 
 # 2. store a provider key for the workspace and test it
 curl -s localhost:8002/api/providers/credentials -H "Authorization: Bearer $TOKEN" \
-  -H 'Content-Type: application/json' -d '{"provider":"groq","api_key":"gsk_..."}'
+  -H 'Content-Type: application/json' -d "{\"provider\":\"groq\",\"api_key\":\"$GROQ_API_KEY\"}"
 curl -s -X POST localhost:8002/api/providers/groq/test -H "Authorization: Bearer $TOKEN"
 
 # 3. call the gateway like any OpenAI-compatible endpoint
-curl -s localhost:8002/v1/chat/completions -H "X-API-Key: ag_live_..." -H 'Content-Type: application/json' \
+curl -s localhost:8002/v1/chat/completions -H "X-API-Key: $AEGIS_API_KEY" -H 'Content-Type: application/json' \
   -d '{"model":"auto","messages":[{"role":"user","content":"Hello"}]}'
 ```
 The response includes an `aegis` block: provider, cost, latency, cache hit, whether usage was estimated.

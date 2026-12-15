@@ -11,13 +11,14 @@ import sys
 
 def main() -> int:
     env = os.environ.copy()
+    dummy = "placeholder_" + ("x" * 24)
     env.setdefault("POSTGRES_USER", "aegis_prod")
-    env.setdefault("POSTGRES_PASSWORD", "prod-pg-secret-0123456789abcdef")
+    env.setdefault("POSTGRES_PASSWORD", dummy)
     env.setdefault("POSTGRES_DB", "aegisgate")
-    env.setdefault("REDIS_PASSWORD", "prod-redis-secret-0123456789abcdef")
-    env.setdefault("JWT_SECRET", "prod-jwt-secret-0123456789abcdef0123456789")
-    env.setdefault("CREDENTIAL_ENCRYPTION_KEY", "prod-cred-key-0123456789abcdef0123456789")
-    env.setdefault("METRICS_TOKEN", "prod-metrics-token-0123456789")
+    env.setdefault("REDIS_PASSWORD", dummy)
+    env.setdefault("JWT_SECRET", dummy)
+    env.setdefault("CREDENTIAL_ENCRYPTION_KEY", dummy)
+    env.setdefault("METRICS_TOKEN", dummy)
     env.setdefault("CORS_ORIGINS", "https://gateway.example.com")
     env.setdefault("AEGIS_DOMAIN", "gateway.example.com")
 
