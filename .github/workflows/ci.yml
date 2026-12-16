@@ -76,7 +76,9 @@ jobs:
           assert.equal((await c.getTrace("req_ci_1")).status_code, 200);
           console.log("PASS: TypeScript SDK CI check");
           '
-      - name: npm audit report (non-blocking)
+      - name: npm audit (production runtime dependencies - blocking)
+        run: npm audit --omit=dev --audit-level=high
+      - name: npm audit (full dev+prod report)
         run: npm audit || true
 
   backend-audit:
@@ -90,8 +92,8 @@ jobs:
         with:
           python-version: "3.11"
       - run: pip install pip-audit
-      - name: pip-audit report (non-blocking)
-        run: pip-audit -r requirements.txt || true
+      - name: pip-audit (blocking on vulnerabilities)
+        run: pip-audit -r requirements.txt
 
   secret-scan:
     runs-on: ubuntu-latest

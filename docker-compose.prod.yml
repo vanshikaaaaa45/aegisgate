@@ -3,6 +3,7 @@
 #   docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
 services:
   postgres:
+    restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER is required}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
@@ -11,9 +12,10 @@ services:
       resources:
         limits:
           cpus: "1.0"
-          memory: 1G
+          memory: 768M
 
   redis:
+    restart: unless-stopped
     command:
       - redis-server
       - --appendonly
@@ -31,32 +33,47 @@ services:
       resources:
         limits:
           cpus: "0.5"
-          memory: 512M
+          memory: 256M
 
   backend:
+    restart: unless-stopped
     environment:
       APP_ENV: production
+      AUTO_MIGRATE: ${AUTO_MIGRATE:-false}
       JWT_SECRET: ${JWT_SECRET:?JWT_SECRET (>=32 chars) is required}
       CREDENTIAL_ENCRYPTION_KEY: ${CREDENTIAL_ENCRYPTION_KEY:?CREDENTIAL_ENCRYPTION_KEY (>=32 chars) is required}
       METRICS_TOKEN: ${METRICS_TOKEN:?METRICS_TOKEN is required}
       CORS_ORIGINS: ${CORS_ORIGINS:?CORS_ORIGINS is required}
+      APP_PUBLIC_URL: ${APP_PUBLIC_URL:-https://${AEGIS_DOMAIN}}
       TRUSTED_PROXIES: ${TRUSTED_PROXIES:-172.16.0.0/12,10.0.0.0/8,127.0.0.1/32}
       RATE_LIMIT_FAIL_OPEN: "false"
       ALLOW_DEV_MOCK_MODE: "false"
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM: ${SMTP_FROM:-noreply@aegisgate.local}
+      SMTP_USE_TLS: ${SMTP_USE_TLS:-starttls}
       DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
       REDIS_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required}@redis:6379/0
     deploy:
       resources:
         limits:
-          cpus: "2.0"
-          memory: 1G
+          cpus: "1.5"
+          memory: 768M
 
   frontend:
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/ >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
     deploy:
       resources:
         limits:
           cpus: "0.5"
-          memory: 256M
+          memory: 128M
 
   proxy:
     image: caddy:2.8.4-alpine
@@ -75,7 +92,12 @@ services:
       backend:
         condition: service_healthy
       frontend:
-        condition: service_started
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 128M
     networks:
       - aegis-net
 

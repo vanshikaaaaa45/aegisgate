@@ -16,5 +16,6 @@ docs/
 *.key
 *.dump
 *.log
+backups/
 proxy/certs/
 evidence/browser-verification/console-logs/

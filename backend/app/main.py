@@ -22,6 +22,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
+from app.email_sender import send_email_sync
 from app.auth import (
     AuthContext,
     build_totp_uri,
@@ -221,16 +222,28 @@ def get_finops_runner() -> FinOpsRunner:
 async def on_startup() -> None:
     settings.validate_security_config()
     try:
-        ensure_schema()
+        if settings.auto_migrate:
+            ensure_schema()
         asyncio.get_running_loop().create_task(run_sweeper_loop(get_repo(), interval_seconds=60, stale_seconds=300))
         if settings.finops_auto_analyze_interval_seconds > 0:
             asyncio.get_running_loop().create_task(
                 run_scheduled_finops_loop(get_finops_runner(), interval_seconds=settings.finops_auto_analyze_interval_seconds)
             )
     except Exception as exc:
-        logger.error("Database migration failed on startup: %s", exc)
+        logger.error("Database startup initialization failed: %s", exc)
         if settings.is_production():
-            raise RuntimeError(f"FATAL: Database migration failed on startup: {exc}") from exc
+            raise RuntimeError(f"FATAL: Database startup initialization failed: {exc}") from exc
+
+
+@app.on_event("shutdown")
+async def on_shutdown() -> None:
+    global _router
+    if _router is not None and hasattr(_router, "aclose"):
+        try:
+            await _router.aclose()
+        except Exception as exc:
+            logger.warning("Router shutdown close warning: %s", exc)
+    logger.info("AegisGate shutdown complete")
 
 
 @app.get("/health")
@@ -548,16 +561,31 @@ async def request_email_verification(
         raise HTTPException(status_code=404, detail="User not found")
     if user.get("email_verified"):
         return {"status": "already_verified"}
-    import os as _os
-
-    if settings.app_env.lower() == "production" and not (_os.getenv("SMTP_HOST") or _os.getenv("EMAIL_DELIVERY_CONFIGURED")):
+    if settings.is_production() and not settings.smtp_host.strip():
         raise HTTPException(status_code=503, detail="Email delivery is not configured for this environment")
     raw_token = _secrets.token_urlsafe(32)
     repo.create_email_verification_token(str(user["id"]), hash_security_token(raw_token), ttl_seconds=86400)
+    if settings.smtp_host.strip():
+        try:
+            await asyncio.to_thread(
+                send_email_sync,
+                settings,
+                to_email=target_email,
+                subject="Verify your AegisGate email address",
+                body_text=(
+                    f"Use this verification token in AegisGate Account Security:\n\n"
+                    f"Token: {raw_token}\n\n"
+                    f"Portal: {settings.app_public_url.rstrip('/')}\n"
+                    f"This token expires in 24 hours."
+                ),
+            )
+        except Exception as exc:
+            logger.error("Failed to send verification email: %s", exc)
+            raise HTTPException(status_code=503, detail="Failed to send verification email via SMTP") from exc
     out: dict[str, Any] = {"status": "sent"}
-    if settings.app_env.lower() != "production":
+    if not settings.is_production():
         out["dev_token"] = raw_token
-        out["delivery_mode"] = "development"
+        out["delivery_mode"] = "smtp" if settings.smtp_host.strip() else "development"
     return out
 
 
@@ -577,13 +605,32 @@ async def confirm_email_verification(req: EmailVerifyConfirmRequest, request: Re
 @app.post("/api/auth/forgot-password")
 async def forgot_password(req: ForgotPasswordRequest, request: Request):
     _enforce_auth_rate_limit(request, "forgot_password", 5, email=req.email)
+    if settings.is_production() and not settings.smtp_host.strip():
+        raise HTTPException(status_code=503, detail="Email delivery is not configured for this environment")
     repo = get_repo()
     user = repo.get_user_by_email(req.email)
     out: dict[str, Any] = {"status": "if_registered_reset_sent"}
     if user and user.get("is_active", True):
         raw_token = _secrets.token_urlsafe(32)
         repo.create_password_reset_token(str(user["id"]), hash_security_token(raw_token), ttl_seconds=1800)
-        if settings.app_env.lower() != "production":
+        if settings.smtp_host.strip():
+            try:
+                await asyncio.to_thread(
+                    send_email_sync,
+                    settings,
+                    to_email=str(user["email"]),
+                    subject="Reset your AegisGate password",
+                    body_text=(
+                        f"Use this password reset token in AegisGate:\n\n"
+                        f"Token: {raw_token}\n\n"
+                        f"Portal: {settings.app_public_url.rstrip('/')}\n"
+                        f"This token expires in 30 minutes."
+                    ),
+                )
+            except Exception as exc:
+                logger.error("Failed to send password reset email: %s", exc)
+                raise HTTPException(status_code=503, detail="Failed to send password reset email via SMTP") from exc
+        if not settings.is_production():
             out["dev_token"] = raw_token
     return out
 

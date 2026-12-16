@@ -50,6 +50,15 @@ class Settings(BaseSettings):
     access_token_ttl_seconds: int = 86400
     metrics_token: str = ""
     trusted_proxies: str = "127.0.0.1/32,::1/128"
+    auto_migrate: bool = True
+
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_user: str = ""
+    smtp_password: str = ""
+    smtp_from: str = "noreply@aegisgate.local"
+    smtp_use_tls: str = "starttls"
+    app_public_url: str = "http://localhost:5174"
 
     def is_production(self) -> bool:
         return self.app_env.strip().lower() in ("production", "prod", "staging")

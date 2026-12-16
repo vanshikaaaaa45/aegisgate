@@ -229,3 +229,39 @@ def test_mfa_setup_blocked_when_already_enabled(monkeypatch):
     assert client.post("/api/auth/mfa/enable", headers=h, json={"code": totp_code(secret)}).status_code == 200
     re_setup = client.post("/api/auth/mfa/setup", headers=h)
     assert re_setup.status_code == 400
+
+
+def test_smtp_email_delivery_and_prod_guard(monkeypatch):
+    client, _ = _setup(monkeypatch)
+    reg = client.post(
+        "/api/auth/register",
+        json={"email": "smtp_user@aegis.test", "password": "StrongPassword123!", "full_name": "SM", "workspace_name": "WS-SM"},
+    )
+    assert reg.status_code == 201
+    h = {"Authorization": f"Bearer {reg.json()['access_token']}"}
+
+    # Production without SMTP_HOST fails closed (503) on both verify-email and forgot-password
+    monkeypatch.setattr(main_module.settings, "app_env", "production")
+    monkeypatch.setattr(main_module.settings, "smtp_host", "")
+    assert client.post("/api/auth/verify-email/request", headers=h, json={}).status_code == 503
+    assert client.post("/api/auth/forgot-password", json={"email": "smtp_user@aegis.test"}).status_code == 503
+
+    # Production with SMTP_HOST sends email via SMTP and never leaks dev_token
+    sent: list[dict] = []
+
+    def _fake_send(cfg, *, to_email, subject, body_text):
+        sent.append({"to": to_email, "subject": subject, "body": body_text})
+
+    monkeypatch.setattr(main_module.settings, "smtp_host", "smtp.example.com")
+    monkeypatch.setattr(main_module, "send_email_sync", _fake_send)
+
+    vr = client.post("/api/auth/verify-email/request", headers=h, json={})
+    assert vr.status_code == 200
+    assert "dev_token" not in vr.json()
+
+    fp = client.post("/api/auth/forgot-password", json={"email": "smtp_user@aegis.test"})
+    assert fp.status_code == 200
+    assert "dev_token" not in fp.json()
+    assert len(sent) == 2
+    assert sent[0]["to"] == "smtp_user@aegis.test"
+    assert sent[1]["to"] == "smtp_user@aegis.test"
