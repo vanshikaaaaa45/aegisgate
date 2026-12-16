@@ -37,6 +37,9 @@ class Settings(BaseSettings):
     # match can return a wrong answer for prompts that differ by one word or number.
     cache_similarity_enabled: bool = False
     cache_hash_prompts_only: bool = False
+    require_email_verification: bool = False
+    finops_auto_analyze_interval_seconds: int = 0
+    otel_exporter_otlp_endpoint: str = ""
 
     # Custom provider base URLs pointing at private/loopback addresses (SSRF risk).
     # None = allowed in development, blocked in production/staging.

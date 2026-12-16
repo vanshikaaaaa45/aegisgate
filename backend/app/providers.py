@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json as _json
+import random
 import time
 from datetime import datetime, timezone
 from typing import Any, AsyncIterator, Awaitable, Callable, Optional
@@ -18,7 +19,22 @@ from app.pricing import calculate_cost_usd, estimate_tokens
 from app.url_guard import build_safe_async_client
 
 _COMPLEX_KEYWORDS = ("architect", "analyze", "compare", "debug", "refactor", "design", "explain in depth")
+_SUMMARIZE_KEYWORDS = ("summarize", "summary", "tldr", "tl;dr", "bullet points", "condense", "briefly")
+_CODING_KEYWORDS = ("code", "python", "sql", "javascript", "typescript", "function", "bug", "debug", "refactor", "stack trace", "regex")
+_REASONING_KEYWORDS = ("architect", "analyze", "compare", "design", "prove", "tradeoff", "explain in depth", "step by step")
 _MAX_RETRY_AFTER_WAIT = 2.0
+
+
+def classify_task(prompt_text: str) -> str:
+    """Classify prompt intent into a routing task category."""
+    low = (prompt_text or "").lower()
+    if any(k in low for k in _CODING_KEYWORDS):
+        return "coding"
+    if any(k in low for k in _REASONING_KEYWORDS) or len(low) > 500:
+        return "reasoning"
+    if any(k in low for k in _SUMMARIZE_KEYWORDS):
+        return "summarization"
+    return "general"
 
 
 class ProviderUnavailableError(RuntimeError):
@@ -72,6 +88,16 @@ class ProviderRouter:
         self._transport_fn = transport_fn
         self._cb = circuit_breaker or SharedCircuitBreaker(redis_url=self._settings.redis_url)
         self._last_tests: dict[str, dict[str, Any]] = {}
+        self._latency_ema_ms: dict[tuple[str, str, str], float] = {}
+
+    def record_model_latency(self, workspace_id: str, provider: str, model_id: str, latency_ms: float) -> None:
+        key = (workspace_id or "global", provider, model_id)
+        prev = self._latency_ema_ms.get(key)
+        val = max(0.0, float(latency_ms))
+        self._latency_ema_ms[key] = round(val if prev is None else (0.7 * prev + 0.3 * val), 2)
+
+    def get_model_latency_ms(self, workspace_id: str, provider: str, model_id: str) -> Optional[float]:
+        return self._latency_ema_ms.get((workspace_id or "global", provider, model_id))
 
     def get_provider_for_model(
         self,
@@ -91,31 +117,157 @@ class ProviderRouter:
         tenant: dict[str, Any],
         requested_model: str,
         prompt_text: str,
+        provider_overrides: Optional[dict[str, dict[str, Any]]] = None,
+        weight_roll: Optional[float] = None,
     ) -> tuple[list[str], str]:
+        ws_id = str(tenant.get("workspace_id") or "global")
         primary = tenant.get("primary_model") or self._settings.default_primary_model
         fallback = tenant.get("fallback_model") or self._settings.default_fast_model
         chain = [m for m in (tenant.get("fallback_chain") or []) if isinstance(m, str) and m.strip()]
         mode = (tenant.get("routing_mode") or "auto").lower()
+        weights: dict[str, float] = {
+            str(k): float(v)
+            for k, v in (tenant.get("routing_weights") or {}).items()
+            if isinstance(v, (int, float)) and float(v) > 0
+        }
+        rules: dict[str, str] = {
+            str(k).lower(): str(v).strip()
+            for k, v in (tenant.get("routing_rules") or {}).items()
+            if isinstance(v, str) and v.strip()
+        }
+
+        def _base_pool() -> list[str]:
+            items = chain if chain else [primary, fallback]
+            if primary and primary not in items:
+                items = [primary, *items]
+            if fallback and fallback not in items:
+                items = [*items, fallback]
+            for wm in weights:
+                if wm not in items:
+                    items.append(wm)
+            return list(dict.fromkeys(m for m in items if m))
+
+        def _health_rank(model_id: str) -> int:
+            spec = resolve_model_spec(model_id, tenant=tenant, provider_overrides=provider_overrides)
+            if spec is None:
+                return 3
+            st = self._cb.get_state(f"{ws_id}:{spec.provider}:{spec.id}")
+            return 0 if st == "CLOSED" else (1 if st == "HALF_OPEN" else 2)
+
+        def _cost_per_1m(model_id: str) -> float:
+            spec = resolve_model_spec(model_id, tenant=tenant, provider_overrides=provider_overrides)
+            if spec is None:
+                return 1e9
+            return float(spec.input_price_per_1m) + float(spec.output_price_per_1m)
+
+        def _latency_ms(model_id: str) -> float:
+            spec = resolve_model_spec(model_id, tenant=tenant, provider_overrides=provider_overrides)
+            if spec is None:
+                return 1e9
+            obs = self.get_model_latency_ms(ws_id, spec.provider, spec.id)
+            if obs is not None:
+                return obs
+            # Unmeasured tie-breaker: prefer faster/smaller models over heavy ones
+            return 500.0 + _cost_per_1m(model_id)
 
         if requested_model and requested_model != "auto":
             rest = chain if chain else [fallback, primary]
             candidates = [requested_model, *rest]
             reason = f"explicit:{requested_model}"
-        elif chain:
-            candidates = list(chain)
-            reason = f"policy:{mode}:chain"
+        elif mode == "weighted" and weights:
+            pool = _base_pool()
+            healthy = [m for m in pool if _health_rank(m) < 2] or pool
+            weighted_pool = [m for m in healthy if m in weights] or healthy
+            total_w = sum(weights.get(m, 1.0) for m in weighted_pool)
+            roll = (weight_roll if weight_roll is not None else random.random()) * total_w
+            acc = 0.0
+            picked = weighted_pool[0]
+            for m in weighted_pool:
+                acc += weights.get(m, 1.0)
+                if roll <= acc:
+                    picked = m
+                    break
+            candidates = [picked, *[m for m in pool if m != picked]]
+            reason = f"policy:weighted:{picked}"
+        elif mode == "task":
+            task = classify_task(prompt_text)
+            pool = _base_pool()
+            rule_model = rules.get(task)
+            if rule_model:
+                candidates = [rule_model, *[m for m in pool if m != rule_model]]
+                reason = f"policy:task:{task}:rule"
+            elif task in ("coding", "reasoning"):
+                candidates = [primary, fallback, *pool]
+                reason = f"policy:task:{task}:capable"
+            else:
+                candidates = [fallback, primary, *pool]
+                reason = f"policy:task:{task}:efficient"
+            candidates = sorted(list(dict.fromkeys(candidates)), key=lambda m: 0 if _health_rank(m) < 2 else 1)
+        elif mode == "latency":
+            pool = _base_pool()
+            candidates = sorted(pool, key=lambda m: (_health_rank(m), _latency_ms(m)))
+            reason = "policy:latency"
         elif mode == "cost":
-            candidates = [fallback, primary]
+            pool = _base_pool()
+            candidates = sorted(pool, key=lambda m: (_health_rank(m), _cost_per_1m(m)))
             reason = "policy:cost"
+        elif chain:
+            candidates = sorted(list(chain), key=lambda m: 0 if _health_rank(m) < 2 else 1)
+            reason = f"policy:{mode}:chain"
         elif mode == "quality":
-            candidates = [primary, fallback]
+            pool = _base_pool()
+            candidates = sorted([primary, fallback, *pool], key=lambda m: 0 if _health_rank(m) < 2 else 1)
             reason = "policy:quality"
         else:
             is_complex = len(prompt_text) > 180 or any(k in prompt_text.lower() for k in _COMPLEX_KEYWORDS)
-            candidates = [primary, fallback] if is_complex else [fallback, primary]
+            raw = [primary, fallback] if is_complex else [fallback, primary]
+            candidates = sorted(raw, key=lambda m: 0 if _health_rank(m) < 2 else 1)
             reason = f"policy:auto:{'complex' if is_complex else 'fast'}"
 
         return list(dict.fromkeys(m for m in candidates if m)), reason
+
+    def explain_routing(
+        self,
+        *,
+        tenant: dict[str, Any],
+        requested_model: str,
+        prompt_text: str,
+        provider_overrides: Optional[dict[str, dict[str, Any]]] = None,
+    ) -> dict[str, Any]:
+        """Return an explainable breakdown of candidate ordering, task, cost, latency, and circuit health."""
+        ws_id = str(tenant.get("workspace_id") or "global")
+        candidates, reason = self.select_candidate_models(
+            tenant=tenant,
+            requested_model=requested_model,
+            prompt_text=prompt_text,
+            provider_overrides=provider_overrides,
+        )
+        details: list[dict[str, Any]] = []
+        for idx, mid in enumerate(candidates):
+            spec = resolve_model_spec(mid, tenant=tenant, provider_overrides=provider_overrides)
+            if spec is None:
+                details.append({"rank": idx + 1, "model_id": mid, "registered": False})
+                continue
+            circuit_key = f"{ws_id}:{spec.provider}:{spec.id}"
+            details.append(
+                {
+                    "rank": idx + 1,
+                    "model_id": spec.id,
+                    "provider": spec.provider,
+                    "registered": True,
+                    "circuit_state": self._cb.get_state(circuit_key),
+                    "observed_latency_ms": self.get_model_latency_ms(ws_id, spec.provider, spec.id),
+                    "blended_cost_per_1m_usd": round(float(spec.input_price_per_1m) + float(spec.output_price_per_1m), 6),
+                    "weight": (tenant.get("routing_weights") or {}).get(spec.id),
+                }
+            )
+        return {
+            "selected_model": candidates[0] if candidates else None,
+            "routing_mode": tenant.get("routing_mode") or "auto",
+            "task_classification": classify_task(prompt_text),
+            "routing_reason": reason,
+            "candidates": details,
+        }
 
     def _resolve_credentials(
         self, provider: str, provider_overrides: Optional[dict[str, dict[str, Any]]] = None
@@ -367,6 +519,7 @@ class ProviderRouter:
                     )
                     latency_ms = round((time.perf_counter() - t0) * 1000, 2)
                     self._cb.record_success(circuit_key)
+                    self.record_model_latency(workspace_id or "global", provider, model, latency_ms)
                     set_circuit_state_metric(provider, model, "CLOSED")
 
                     p_tok = int(res["prompt_tokens"])

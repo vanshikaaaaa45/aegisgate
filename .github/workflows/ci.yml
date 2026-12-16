@@ -58,6 +58,24 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
       - run: npm ci
       - run: npm run build
+      - name: TypeScript SDK verification
+        working-directory: .
+        run: |
+          node --input-type=module -e '
+          import assert from "node:assert/strict";
+          import { AegisGateClient } from "./sdks/typescript/index.mjs";
+          globalThis.fetch = async (url) => {
+            if (url.endsWith("/v1/chat/completions")) return new Response(JSON.stringify({ id: "req_ci_1", choices: [{ message: { content: "ok" } }] }), { status: 200 });
+            if (url.endsWith("/api/prompts/p1/render")) return new Response(JSON.stringify({ rendered: "hi CI" }), { status: 200 });
+            if (url.endsWith("/api/observability/traces/req_ci_1")) return new Response(JSON.stringify({ request_id: "req_ci_1", status_code: 200 }), { status: 200 });
+            return new Response("{}", { status: 404 });
+          };
+          const c = new AegisGateClient({ baseUrl: "https://gw.local", apiKey: "ag_live_ci", bearerToken: "jwt_ci", workspaceId: "ws_ci" });
+          assert.equal((await c.chatCompletions({ model: "auto", messages: [{ role: "user", content: "hi" }] })).id, "req_ci_1");
+          assert.equal((await c.renderPrompt("p1", { name: "CI" })).rendered, "hi CI");
+          assert.equal((await c.getTrace("req_ci_1")).status_code, 200);
+          console.log("PASS: TypeScript SDK CI check");
+          '
       - name: npm audit report (non-blocking)
         run: npm audit || true
 

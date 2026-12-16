@@ -13,7 +13,7 @@ import json
 import math
 import re
 import time
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import redis
 
@@ -72,9 +72,13 @@ class SemanticCache:
         allow_local_fallback: bool = True,
         similarity_enabled: bool = False,
         hash_prompts_only: bool = False,
+        embedding_fn: Optional[Callable[[str], list[float]]] = None,
+        min_safe_similarity: float = 0.85,
     ) -> None:
         self.similarity_enabled = similarity_enabled
         self.hash_prompts_only = hash_prompts_only
+        self.embedding_fn = embedding_fn
+        self.min_safe_similarity = float(min_safe_similarity)
         self.redis_url = redis_url
         self.ttl_seconds = ttl_seconds
         self.max_entries = max_entries_per_tenant
@@ -185,7 +189,8 @@ class SemanticCache:
         if not scoped:
             return None
 
-        query_vec = embed_prompt(prompt)
+        query_vec = self._embed(prompt)
+        effective_threshold = max(float(threshold), self.min_safe_similarity) if self.embedding_fn is not None else float(threshold)
         best_sim = -1.0
         best_entry: Optional[dict[str, Any]] = None
         for item in scoped:
@@ -193,9 +198,19 @@ class SemanticCache:
             if sim > best_sim:
                 best_sim = sim
                 best_entry = item
-        if best_entry is not None and best_sim >= float(threshold):
-            return {**best_entry, "similarity": round(best_sim, 4), "match_type": "semantic"}
+        if best_entry is not None and best_sim >= effective_threshold:
+            return {**best_entry, "similarity": round(best_sim, 4), "match_type": "embedding" if self.embedding_fn is not None else "semantic"}
         return None
+
+    def _embed(self, prompt: str) -> list[float]:
+        if self.embedding_fn is not None:
+            try:
+                vec = self.embedding_fn(prompt)
+                if vec and isinstance(vec, list):
+                    return [float(x) for x in vec]
+            except Exception:
+                pass
+        return embed_prompt(prompt)
 
     def store(
         self,
@@ -233,7 +248,7 @@ class SemanticCache:
             "exact_hash": exact_hash,
             "prompt_sha256": prompt_sha,
             "prompt": prompt[:500] if keep_text else "",
-            "embedding": embed_prompt(prompt) if self.similarity_enabled else [],
+            "embedding": self._embed(prompt) if self.similarity_enabled else [],
             "response_text": response_text,
             "model_used": model_used,
             "provider": provider,

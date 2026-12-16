@@ -17,3 +17,4 @@ docs/
 *.dump
 *.log
 proxy/certs/
+evidence/browser-verification/console-logs/

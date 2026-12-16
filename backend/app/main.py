@@ -13,7 +13,7 @@ import secrets as _secrets
 import time
 import uuid
 from datetime import datetime
-from typing import Any, Literal, Optional
+from typing import Annotated, Any, Literal, Optional
 
 import psycopg
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -24,17 +24,43 @@ from pydantic import BaseModel, Field
 
 from app.auth import (
     AuthContext,
+    build_totp_uri,
     create_access_token,
+    create_mfa_challenge_token,
+    decode_access_token,
+    decode_mfa_challenge_token,
+    generate_recovery_codes,
+    generate_totp_secret,
     get_current_auth,
     hash_password,
+    hash_security_token,
+    normalize_recovery_code,
     require_roles,
     verify_password,
+    verify_totp,
 )
 
 from app.config import get_settings
 from app.db import check_db_health, check_redis_health, ensure_schema
-from app.finops_agent import AnalyzeRequest, ApproveRecommendationRequest, FinOpsRunner
-from app.guardrails import inspect_and_sanitize
+from app.finops_agent import (
+    AnalyzeRequest,
+    ApproveRecommendationRequest,
+    FinOpsRunner,
+    ReconcileRequest,
+    RevertRecommendationRequest,
+    reconcile_provider_costs,
+    run_scheduled_finops_loop,
+    run_scheduled_finops_once,
+)
+from app.guardrails import (
+    StreamingSanitizer,
+    inspect_and_sanitize,
+    inspect_retrieval_chunks,
+    inspect_tool_call,
+    merge_security_policies,
+    run_adversarial_security_eval,
+    sanitize_output,
+)
 from app.metrics import (
     ACTIVE_REQUESTS_GAUGE,
     BUDGET_REJECTIONS_TOTAL,
@@ -48,6 +74,7 @@ from app.metrics import (
     record_tokens_and_cost_metric,
 )
 from app.model_registry import PRICING_VERSION, resolve_model_spec, validate_model_request
+from app.otel import TraceContext, export_otlp_spans_best_effort, parse_or_create_trace_id
 from app.pricing import calculate_cost_usd, estimate_tokens, list_model_catalog
 from app.providers import NonRetryableProviderError, ProviderRouter, ProviderUnavailableError
 from app.rate_limiter import RateLimiterUnavailableError, SlidingWindowRateLimiter
@@ -82,7 +109,9 @@ class CreateTenantRequest(BaseModel):
     primary_model: str = Field(default="openai/gpt-oss-120b")
     fallback_model: str = Field(default="openai/gpt-oss-20b")
     fallback_chain: Optional[list[str]] = None
-    routing_mode: Literal["auto", "quality", "cost"] = "auto"
+    routing_mode: Literal["auto", "quality", "cost", "latency", "weighted", "task"] = "auto"
+    routing_weights: Optional[dict[str, float]] = None
+    routing_rules: Optional[dict[str, str]] = None
     cache_threshold: float = Field(default=0.90, ge=0.5, le=0.99)
 
 
@@ -92,14 +121,22 @@ class UpdateTenantRequest(BaseModel):
     primary_model: Optional[str] = None
     fallback_model: Optional[str] = None
     fallback_chain: Optional[list[str]] = None
-    routing_mode: Optional[Literal["auto", "quality", "cost"]] = None
+    routing_mode: Optional[Literal["auto", "quality", "cost", "latency", "weighted", "task"]] = None
+    routing_weights: Optional[dict[str, float]] = None
+    routing_rules: Optional[dict[str, str]] = None
     cache_threshold: Optional[float] = Field(default=None, ge=0.5, le=0.99)
     guardrail_policy: Optional[dict[str, Any]] = None
 
 
+class SimulateRoutingRequest(BaseModel):
+    tenant_id: str
+    prompt: str = Field(..., min_length=1, max_length=10000)
+    requested_model: str = "auto"
+
+
 class ChatMessage(BaseModel):
     role: Literal["system", "user", "assistant"]
-    content: str = Field(..., min_length=1, max_length=100000)
+    content: Annotated[str, Field(min_length=1, max_length=100000)] | list[dict[str, Any]] = Field(..., min_length=1)
 
 
 class ChatCompletionRequest(BaseModel):
@@ -186,6 +223,10 @@ async def on_startup() -> None:
     try:
         ensure_schema()
         asyncio.get_running_loop().create_task(run_sweeper_loop(get_repo(), interval_seconds=60, stale_seconds=300))
+        if settings.finops_auto_analyze_interval_seconds > 0:
+            asyncio.get_running_loop().create_task(
+                run_scheduled_finops_loop(get_finops_runner(), interval_seconds=settings.finops_auto_analyze_interval_seconds)
+            )
     except Exception as exc:
         logger.error("Database migration failed on startup: %s", exc)
         if settings.is_production():
@@ -314,6 +355,62 @@ def _set_session_cookie(response: Response, token: str) -> None:
     )
 
 
+def _safe_user_payload(user: dict[str, Any]) -> dict[str, Any]:
+    hidden = {"password_hash", "mfa_secret_enc", "mfa_pending_secret_enc"}
+    return {k: v for k, v in user.items() if k not in hidden}
+
+
+def _record_user_session(repo: Any, request: Request, token: str, user_id: str, workspace_id: str) -> None:
+    if not hasattr(repo, "create_user_session"):
+        return
+    claims = decode_access_token(token)
+    jti = str(claims.get("jti") or "")
+    exp_ts = int(claims.get("exp") or (time.time() + 86400))
+    if not jti:
+        return
+    ip = _extract_client_ip(request)
+    ua = (request.headers.get("user-agent") or "")[:256]
+    repo.create_user_session(
+        user_id=user_id,
+        workspace_id=workspace_id,
+        token_jti=jti,
+        ip_address=ip,
+        user_agent=ua,
+        expires_at_ts=exp_ts,
+    )
+
+
+class EmailVerifyRequest(BaseModel):
+    email: Optional[str] = Field(default=None, min_length=3, max_length=255)
+
+
+class EmailVerifyConfirmRequest(BaseModel):
+    token: str = Field(..., min_length=8, max_length=256)
+
+
+class ForgotPasswordRequest(BaseModel):
+    email: str = Field(..., min_length=3, max_length=255)
+
+
+class ResetPasswordRequest(BaseModel):
+    token: str = Field(..., min_length=8, max_length=256)
+    new_password: str = Field(..., min_length=10, max_length=256)
+
+
+class MfaCodeRequest(BaseModel):
+    code: str = Field(..., min_length=6, max_length=32)
+
+
+class MfaDisableRequest(BaseModel):
+    password: str = Field(..., min_length=1, max_length=256)
+    code: str = Field(..., min_length=6, max_length=32)
+
+
+class MfaVerifyLoginRequest(BaseModel):
+    mfa_token: str = Field(..., min_length=20, max_length=2048)
+    code: str = Field(..., min_length=6, max_length=32)
+
+
 @app.post("/api/auth/register", status_code=201)
 async def auth_register(req: RegisterRequest, request: Request, response: Response):
     _enforce_auth_rate_limit(request, "register", 10, email=req.email)
@@ -344,11 +441,12 @@ async def auth_register(req: RegisterRequest, request: Request, response: Respon
         workspace_id=str(ws["id"]),
         role="owner",
     )
+    _record_user_session(repo, request, token, str(user["id"]), str(ws["id"]))
     _set_session_cookie(response, token)
     return {
         "access_token": token,
         "token_type": "bearer",
-        "user": user,
+        "user": _safe_user_payload(user),
         "workspace": ws,
         "role": "owner",
     }
@@ -363,6 +461,8 @@ async def auth_login(req: LoginRequest, request: Request, response: Response):
         raise HTTPException(status_code=401, detail="Invalid email or password")
     if not user.get("is_active", True):
         raise HTTPException(status_code=403, detail="Account is disabled")
+    if settings.require_email_verification and not user.get("email_verified", False):
+        raise HTTPException(status_code=403, detail="Email verification required before login")
 
     workspaces = repo.list_user_workspaces(str(user["id"]))
     if not workspaces:
@@ -375,18 +475,31 @@ async def auth_login(req: LoginRequest, request: Request, response: Response):
             raise HTTPException(status_code=403, detail="Access denied for requested workspace")
         chosen = match
 
+    if user.get("mfa_enabled", False):
+        mfa_token = create_mfa_challenge_token(
+            user_id=str(user["id"]),
+            email=str(user["email"]),
+            workspace_id=str(chosen["id"]),
+            role=str(chosen["role"]),
+        )
+        return {
+            "mfa_required": True,
+            "mfa_token": mfa_token,
+            "user": _safe_user_payload(user),
+        }
+
     token = create_access_token(
         user_id=str(user["id"]),
         email=str(user["email"]),
         workspace_id=str(chosen["id"]),
         role=str(chosen["role"]),
     )
+    _record_user_session(repo, request, token, str(user["id"]), str(chosen["id"]))
     _set_session_cookie(response, token)
-    safe_user = {k: v for k, v in user.items() if k != "password_hash"}
     return {
         "access_token": token,
         "token_type": "bearer",
-        "user": safe_user,
+        "user": _safe_user_payload(user),
         "workspace": chosen,
         "workspaces": workspaces,
         "role": chosen["role"],
@@ -402,13 +515,230 @@ async def auth_logout(response: Response, auth: AuthContext = Depends(get_curren
 
 @app.get("/api/auth/me")
 async def auth_me(auth: AuthContext = Depends(get_current_auth)):
-    workspaces = get_repo().list_user_workspaces(auth.user_id)
+    repo = get_repo()
+    workspaces = repo.list_user_workspaces(auth.user_id)
+    u = repo.get_user_by_id(auth.user_id) if hasattr(repo, "get_user_by_id") else None
     return {
-        "user": {"id": auth.user_id, "email": auth.email, "full_name": auth.full_name},
+        "user": {
+            "id": auth.user_id,
+            "email": auth.email,
+            "full_name": auth.full_name,
+            "email_verified": bool(u.get("email_verified")) if u else False,
+            "mfa_enabled": bool(u.get("mfa_enabled")) if u else False,
+        },
         "workspace": {"id": auth.workspace_id, "name": auth.workspace_name},
         "role": auth.role,
         "workspaces": workspaces,
     }
+
+
+@app.post("/api/auth/verify-email/request")
+async def request_email_verification(
+    request: Request,
+    req: EmailVerifyRequest = EmailVerifyRequest(),
+    auth: AuthContext = Depends(get_current_auth),
+):
+    if req.email and req.email.strip().lower() != auth.email.lower():
+        raise HTTPException(status_code=403, detail="Cannot request verification for another account")
+    target_email = auth.email
+    _enforce_auth_rate_limit(request, "verify_email_request", 5, email=target_email)
+    repo = get_repo()
+    user = repo.get_user_by_id(auth.user_id)
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+    if user.get("email_verified"):
+        return {"status": "already_verified"}
+    import os as _os
+
+    if settings.app_env.lower() == "production" and not (_os.getenv("SMTP_HOST") or _os.getenv("EMAIL_DELIVERY_CONFIGURED")):
+        raise HTTPException(status_code=503, detail="Email delivery is not configured for this environment")
+    raw_token = _secrets.token_urlsafe(32)
+    repo.create_email_verification_token(str(user["id"]), hash_security_token(raw_token), ttl_seconds=86400)
+    out: dict[str, Any] = {"status": "sent"}
+    if settings.app_env.lower() != "production":
+        out["dev_token"] = raw_token
+        out["delivery_mode"] = "development"
+    return out
+
+
+@app.post("/api/auth/verify-email/confirm")
+async def confirm_email_verification(req: EmailVerifyConfirmRequest, request: Request):
+    _enforce_auth_rate_limit(request, "verify_email_confirm", 10)
+    token = req.token.strip()
+    if not token:
+        raise HTTPException(status_code=400, detail="Verification token is required")
+    repo = get_repo()
+    updated = repo.consume_email_verification_token(hash_security_token(token))
+    if not updated:
+        raise HTTPException(status_code=400, detail="Invalid or expired verification token")
+    return {"status": "verified", "user": _safe_user_payload(updated)}
+
+
+@app.post("/api/auth/forgot-password")
+async def forgot_password(req: ForgotPasswordRequest, request: Request):
+    _enforce_auth_rate_limit(request, "forgot_password", 5, email=req.email)
+    repo = get_repo()
+    user = repo.get_user_by_email(req.email)
+    out: dict[str, Any] = {"status": "if_registered_reset_sent"}
+    if user and user.get("is_active", True):
+        raw_token = _secrets.token_urlsafe(32)
+        repo.create_password_reset_token(str(user["id"]), hash_security_token(raw_token), ttl_seconds=1800)
+        if settings.app_env.lower() != "production":
+            out["dev_token"] = raw_token
+    return out
+
+
+@app.post("/api/auth/reset-password")
+async def reset_password(req: ResetPasswordRequest, request: Request):
+    _enforce_auth_rate_limit(request, "reset_password", 10)
+    repo = get_repo()
+    pw_hash = hash_password(req.new_password)
+    uid = repo.consume_password_reset_token(hash_security_token(req.token.strip()), pw_hash)
+    if not uid:
+        raise HTTPException(status_code=400, detail="Invalid or expired password reset token")
+    return {"status": "password_reset"}
+
+
+@app.post("/api/auth/mfa/setup")
+async def mfa_setup(auth: AuthContext = Depends(get_current_auth)):
+    repo = get_repo()
+    user = repo.get_user_by_id(auth.user_id)
+    if user and user.get("mfa_enabled"):
+        raise HTTPException(status_code=400, detail="MFA is already enabled; disable it before re-enrolling")
+    secret = generate_totp_secret()
+    repo.set_pending_mfa_secret(auth.user_id, _encrypt_secret(secret))
+    return {
+        "secret": secret,
+        "otpauth_uri": build_totp_uri(secret, auth.email),
+    }
+
+
+@app.post("/api/auth/mfa/enable")
+async def mfa_enable(req: MfaCodeRequest, auth: AuthContext = Depends(get_current_auth)):
+    repo = get_repo()
+    user = repo.get_user_by_id(auth.user_id)
+    pending_enc = str((user or {}).get("mfa_pending_secret_enc") or "")
+    if not pending_enc:
+        raise HTTPException(status_code=400, detail="No pending MFA setup found; call /api/auth/mfa/setup first")
+    secret = _decrypt_secret(pending_enc)
+    if not verify_totp(secret, req.code):
+        raise HTTPException(status_code=400, detail="Invalid TOTP verification code")
+    recovery_codes = generate_recovery_codes(8)
+    hashes = [hash_security_token(normalize_recovery_code(c)) for c in recovery_codes]
+    repo.enable_mfa(auth.user_id, hashes)
+    repo.record_admin_audit(
+        workspace_id=auth.workspace_id,
+        actor_user_id=auth.user_id,
+        actor_email=auth.email,
+        action="user.mfa_enabled",
+        resource_type="user",
+        resource_id=auth.user_id,
+    )
+    return {"mfa_enabled": True, "recovery_codes": recovery_codes}
+
+
+@app.post("/api/auth/mfa/disable")
+async def mfa_disable(req: MfaDisableRequest, auth: AuthContext = Depends(get_current_auth)):
+    repo = get_repo()
+    user = repo.get_user_by_id(auth.user_id)
+    if not user or not verify_password(req.password, str(user.get("password_hash") or "")):
+        raise HTTPException(status_code=401, detail="Invalid password")
+    if not user.get("mfa_enabled"):
+        raise HTTPException(status_code=400, detail="MFA is not enabled")
+    secret = _decrypt_secret(str(user.get("mfa_secret_enc") or ""))
+    ok = verify_totp(secret, req.code) or repo.consume_mfa_recovery_code(
+        auth.user_id, hash_security_token(normalize_recovery_code(req.code))
+    )
+    if not ok:
+        raise HTTPException(status_code=400, detail="Invalid TOTP or recovery code")
+    repo.disable_mfa(auth.user_id)
+    repo.record_admin_audit(
+        workspace_id=auth.workspace_id,
+        actor_user_id=auth.user_id,
+        actor_email=auth.email,
+        action="user.mfa_disabled",
+        resource_type="user",
+        resource_id=auth.user_id,
+    )
+    return {"mfa_enabled": False}
+
+
+@app.post("/api/auth/mfa/recovery-codes/regenerate")
+async def mfa_regenerate_recovery_codes(req: MfaCodeRequest, auth: AuthContext = Depends(get_current_auth)):
+    repo = get_repo()
+    user = repo.get_user_by_id(auth.user_id)
+    if not user or not user.get("mfa_enabled"):
+        raise HTTPException(status_code=400, detail="MFA is not enabled")
+    secret = _decrypt_secret(str(user.get("mfa_secret_enc") or ""))
+    if not verify_totp(secret, req.code):
+        raise HTTPException(status_code=400, detail="Invalid TOTP code")
+    recovery_codes = generate_recovery_codes(8)
+    repo.replace_mfa_recovery_codes(auth.user_id, [hash_security_token(normalize_recovery_code(c)) for c in recovery_codes])
+    return {"recovery_codes": recovery_codes}
+
+
+@app.post("/api/auth/mfa/verify")
+async def mfa_verify_login(req: MfaVerifyLoginRequest, request: Request, response: Response):
+    claims = decode_mfa_challenge_token(req.mfa_token)
+    _enforce_auth_rate_limit(request, "mfa_verify", 10, email=str(claims.get("email") or ""))
+    repo = get_repo()
+    uid = str(claims["sub"])
+    user = repo.get_user_by_id(uid)
+    if not user or not user.get("is_active", True) or not user.get("mfa_enabled"):
+        raise HTTPException(status_code=401, detail="MFA verification failed")
+    secret = _decrypt_secret(str(user.get("mfa_secret_enc") or ""))
+    ok = verify_totp(secret, req.code) or repo.consume_mfa_recovery_code(
+        uid, hash_security_token(normalize_recovery_code(req.code))
+    )
+    if not ok:
+        raise HTTPException(status_code=401, detail="Invalid MFA or recovery code")
+
+    workspaces = repo.list_user_workspaces(uid)
+    chosen = next((w for w in workspaces if str(w["id"]) == str(claims["workspace_id"])), workspaces[0] if workspaces else None)
+    if not chosen:
+        raise HTTPException(status_code=403, detail="User has no workspace memberships")
+
+    token = create_access_token(
+        user_id=uid,
+        email=str(user["email"]),
+        workspace_id=str(chosen["id"]),
+        role=str(chosen["role"]),
+    )
+    _record_user_session(repo, request, token, uid, str(chosen["id"]))
+    _set_session_cookie(response, token)
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "user": _safe_user_payload(user),
+        "workspace": chosen,
+        "workspaces": workspaces,
+        "role": chosen["role"],
+    }
+
+
+@app.get("/api/auth/sessions")
+async def list_sessions(auth: AuthContext = Depends(get_current_auth)):
+    rows = get_repo().list_user_sessions(auth.user_id)
+    sessions = []
+    for r in rows:
+        item = {k: v for k, v in r.items() if k != "token_jti"}
+        item["is_current"] = bool(auth.token_jti and r.get("token_jti") == auth.token_jti)
+        sessions.append(item)
+    return {"count": len(sessions), "sessions": sessions}
+
+
+@app.delete("/api/auth/sessions/{session_id}")
+async def revoke_session(session_id: str, auth: AuthContext = Depends(get_current_auth)):
+    ok = get_repo().revoke_user_session(auth.user_id, session_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Active session not found")
+    return {"status": "revoked", "session_id": session_id}
+
+
+@app.post("/api/auth/sessions/revoke-others")
+async def revoke_other_sessions(auth: AuthContext = Depends(get_current_auth)):
+    count = get_repo().revoke_other_user_sessions(auth.user_id, auth.token_jti)
+    return {"status": "revoked_others", "revoked_count": count}
 
 
 @app.post("/api/tenants", status_code=201)
@@ -723,12 +1053,37 @@ async def upsert_provider_credential(
     return saved
 
 
+@app.delete("/api/providers/credentials/{provider}")
+async def delete_provider_credential(
+    provider: Literal["groq", "openai", "ollama"],
+    auth: AuthContext = Depends(require_roles("owner", "admin")),
+):
+    repo = get_repo()
+    deleted = repo.delete_workspace_provider(auth.workspace_id, provider) if hasattr(repo, "delete_workspace_provider") else False
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Provider configuration not found in your workspace")
+    repo.record_admin_audit(
+        workspace_id=auth.workspace_id,
+        actor_user_id=auth.user_id,
+        actor_email=auth.email,
+        action="provider.credential_deleted",
+        resource_type="provider",
+        resource_id=provider,
+        details={"provider": provider},
+    )
+    return {"status": "deleted", "provider": provider}
+
+
 @app.post("/v1/chat/completions")
 async def chat_completions(
     req: ChatCompletionRequest,
     authorization: Optional[str] = Header(default=None),
     x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
+    traceparent: Optional[str] = Header(default=None),
 ):
+    _trace_id, _parent_span = parse_or_create_trace_id(traceparent)
+    trace_ctx = TraceContext(trace_id=_trace_id, parent_span_id=_parent_span)
+    _t_auth = time.perf_counter()
     raw_key = _extract_api_key(authorization, x_api_key)
     repo = get_repo()
     tenant = repo.authenticate_key(raw_key)
@@ -761,8 +1116,11 @@ async def chat_completions(
         BUDGET_REJECTIONS_TOTAL.labels(reason="daily_budget").inc()
         raise HTTPException(status_code=429, detail="Tenant daily USD budget exceeded")
 
-    # 3. Security Guardrails (configurable prompt injection block + PII/secret redaction)
-    g_policy = tenant.get("guardrail_policy") or {}
+    # 3. Security Guardrails (workspace security policy merged with per-application overrides)
+    trace_ctx.add_span("gateway.auth_and_limits", _t_auth)
+    _t_guard = time.perf_counter()
+    ws_sec_policy = repo.get_workspace_security_policy(str(tenant.get("workspace_id") or "")) if hasattr(repo, "get_workspace_security_policy") and tenant.get("workspace_id") else {}
+    g_policy = merge_security_policies(ws_sec_policy, tenant.get("guardrail_policy") or {})
     log_preview = bool(g_policy.get("log_prompt_preview", True))
     messages_dicts = [m.model_dump() for m in req.messages]
     guard = inspect_and_sanitize(messages_dicts, policy=g_policy)
@@ -803,8 +1161,10 @@ async def chat_completions(
             redacted_preview=guard.redacted_preview,
         )
 
+    trace_ctx.add_span("gateway.guardrails", _t_guard, attributes={"status": guard.guardrail_status})
     sanitized_messages = guard.sanitized_messages
-    raw_preview = next((m["content"] for m in reversed(sanitized_messages) if m["role"] == "user"), "")
+    last_user_content = next((m["content"] for m in reversed(sanitized_messages) if m["role"] == "user"), "")
+    raw_preview = last_user_content if isinstance(last_user_content, str) else guard.redacted_preview
     cache_prompt = raw_preview
     prompt_preview = raw_preview if log_preview else "[PREVIEW_DISABLED_BY_POLICY]"
 
@@ -991,6 +1351,7 @@ async def chat_completions(
             )
         else:
             repo.record_request(
+                request_id=request_id,
                 tenant_id=tid,
                 model_requested=req.model,
                 model_used=model_used,
@@ -1058,20 +1419,35 @@ async def chat_completions(
             stream_completed = False
             stream_error: Optional[str] = None
             last_lease = time.monotonic()
+            stream_sanitizer = StreamingSanitizer(policy=g_policy)
             try:
                 async for piece in token_iter:
-                    chunks.append(piece)
                     if time.monotonic() - last_lease > 60:
                         repo.extend_budget_reservation(reservation_id)
                         last_lease = time.monotonic()
+                    safe_piece = stream_sanitizer.feed(piece)
+                    if not safe_piece:
+                        continue
+                    chunks.append(safe_piece)
                     chunk = {
                         "id": cmpl_id,
                         "object": "chat.completion.chunk",
                         "created": created_ts,
                         "model": model_used,
-                        "choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": None}],
+                        "choices": [{"index": 0, "delta": {"content": safe_piece}, "finish_reason": None}],
                     }
                     yield f"data: {_json.dumps(chunk)}\n\n"
+                tail_piece = stream_sanitizer.flush()
+                if tail_piece:
+                    chunks.append(tail_piece)
+                    tail_chunk = {
+                        "id": cmpl_id,
+                        "object": "chat.completion.chunk",
+                        "created": created_ts,
+                        "model": model_used,
+                        "choices": [{"index": 0, "delta": {"content": tail_piece}, "finish_reason": None}],
+                    }
+                    yield f"data: {_json.dumps(tail_chunk)}\n\n"
                 end_chunk = {
                     "id": cmpl_id,
                     "object": "chat.completion.chunk",
@@ -1082,8 +1458,25 @@ async def chat_completions(
                 stream_completed = True
                 yield f"data: {_json.dumps(end_chunk)}\n\n"
                 yield "data: [DONE]\n\n"
+            except asyncio.CancelledError:
+                tail_piece = stream_sanitizer.flush()
+                if tail_piece:
+                    chunks.append(tail_piece)
+                stream_error = "Client disconnected before stream completion"
+                raise
             except Exception as exc:
                 logger.warning("Upstream stream failed: %s", exc)
+                tail_piece = stream_sanitizer.flush()
+                if tail_piece:
+                    chunks.append(tail_piece)
+                    tail_chunk = {
+                        "id": cmpl_id,
+                        "object": "chat.completion.chunk",
+                        "created": created_ts,
+                        "model": model_used,
+                        "choices": [{"index": 0, "delta": {"content": tail_piece}, "finish_reason": None}],
+                    }
+                    yield f"data: {_json.dumps(tail_chunk)}\n\n"
                 stream_error = "Upstream stream failed before completion"
                 yield f"data: {_json.dumps({'error': {'type': 'upstream_error', 'code': 'upstream_interrupted', 'message': stream_error, 'request_id': request_id}})}\n\n"
             finally:
@@ -1109,6 +1502,13 @@ async def chat_completions(
                     error_message=stream_error or (None if stream_completed else "Stream interrupted before completion"),
                     usage_estimated=True,
                 )
+                trace_ctx.add_span("gateway.upstream", t_s, attributes={"provider": prov_used, "model": model_used})
+                if hasattr(repo, "save_request_trace"):
+                    repo.save_request_trace(request_id, trace_ctx.trace_id, trace_ctx.spans)
+                if settings.otel_exporter_otlp_endpoint:
+                    asyncio.get_running_loop().create_task(
+                        export_otlp_spans_best_effort(settings.otel_exporter_otlp_endpoint, trace_ctx, request_id)
+                    )
                 repo.reconcile_budget_reservation(reservation_id)
                 record_request_metric(prov_used, model_used, status_val)
                 REQUEST_LATENCY_MS.observe(lat_ms)
@@ -1118,6 +1518,7 @@ async def chat_completions(
         return StreamingResponse(_live_sse(), media_type="text/event-stream")
 
     ACTIVE_REQUESTS_GAUGE.inc()
+    _t_up = time.perf_counter()
     try:
         result = await get_router().complete_with_fallback(
             tenant=tenant,
@@ -1193,6 +1594,14 @@ async def chat_completions(
     finally:
         ACTIVE_REQUESTS_GAUGE.dec()
 
+    out_text, out_redactions = sanitize_output(str(result.get("content", "")), policy=g_policy)
+    result["content"] = out_text
+    if out_redactions:
+        for rname in out_redactions:
+            if rname not in guard.redactions:
+                guard.redactions.append(rname)
+        GUARDRAIL_EVENTS_TOTAL.labels(action="redacted").inc()
+
     if not req.bypass_cache and req.temperature <= 0.4 and cache_prompt:
         cache.store(
             tenant_id=tid,
@@ -1229,6 +1638,13 @@ async def chat_completions(
         usage_estimated=bool(result.get("usage_estimated", False)),
         attempts=result.get("attempts"),
     )
+    trace_ctx.add_span("gateway.upstream", _t_up, attributes={"provider": result["provider"], "model": result["model_used"]})
+    if hasattr(repo, "save_request_trace"):
+        repo.save_request_trace(request_id, trace_ctx.trace_id, trace_ctx.spans)
+    if settings.otel_exporter_otlp_endpoint:
+        asyncio.get_running_loop().create_task(
+            export_otlp_spans_best_effort(settings.otel_exporter_otlp_endpoint, trace_ctx, request_id)
+        )
     repo.reconcile_budget_reservation(reservation_id)
     record_request_metric(result["provider"], result["model_used"], "success")
     record_tokens_and_cost_metric(
@@ -1246,44 +1662,51 @@ async def chat_completions(
     if req.stream:
         return _sse_stream_response(str(result["content"]), str(result["model_used"]))
 
-    return {
-        "id": f"chatcmpl-{uuid.uuid4().hex[:16]}",
-        "object": "chat.completion",
-        "created": int(time.time()),
-        "model": result["model_used"],
-        "choices": [
-            {
-                "index": 0,
-                "message": {"role": "assistant", "content": result["content"]},
-                "finish_reason": "stop",
-            }
-        ],
-        "usage": {
-            "prompt_tokens": result["prompt_tokens"],
-            "completion_tokens": result["completion_tokens"],
-            "total_tokens": result["prompt_tokens"] + result["completion_tokens"],
+    return JSONResponse(
+        content={
+            "id": f"chatcmpl-{uuid.uuid4().hex[:16]}",
+            "object": "chat.completion",
+            "created": int(time.time()),
+            "model": result["model_used"],
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": result["content"]},
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {
+                "prompt_tokens": result["prompt_tokens"],
+                "completion_tokens": result["completion_tokens"],
+                "total_tokens": result["prompt_tokens"] + result["completion_tokens"],
+            },
+            "aegis": {
+                "request_id": request_id,
+                "trace_id": trace_ctx.trace_id,
+                "tenant": tenant["name"],
+                "provider": result["provider"],
+                "is_mock": bool(result.get("is_mock", False)),
+                "usage_estimated": bool(result.get("usage_estimated", False)),
+                "cost_usd": result["cost_usd"],
+                "estimated_cost_usd": est_cost,
+                "cost_source": result.get("cost_source", "estimated"),
+                "pricing_version": result.get("pricing_version", PRICING_VERSION),
+                "price_known": bool(result.get("price_known", True)),
+                "possible_duplicate": bool(result.get("possible_duplicate", False)),
+                "routing_reason": result.get("routing_reason", routing_reason),
+                "fallback_reason": result.get("fallback_reason", ""),
+                "latency_ms": result["latency_ms"],
+                "cache_hit": False,
+                "fallback_triggered": result["fallback_triggered"],
+                "guardrail_status": guard.guardrail_status,
+                "redactions": guard.redactions,
+            },
         },
-        "aegis": {
-            "request_id": request_id,
-            "tenant": tenant["name"],
-            "provider": result["provider"],
-            "is_mock": bool(result.get("is_mock", False)),
-            "usage_estimated": bool(result.get("usage_estimated", False)),
-            "cost_usd": result["cost_usd"],
-            "estimated_cost_usd": est_cost,
-            "cost_source": result.get("cost_source", "estimated"),
-            "pricing_version": result.get("pricing_version", PRICING_VERSION),
-            "price_known": bool(result.get("price_known", True)),
-            "possible_duplicate": bool(result.get("possible_duplicate", False)),
-            "routing_reason": result.get("routing_reason", routing_reason),
-            "fallback_reason": result.get("fallback_reason", ""),
-            "latency_ms": result["latency_ms"],
-            "cache_hit": False,
-            "fallback_triggered": result["fallback_triggered"],
-            "guardrail_status": guard.guardrail_status,
-            "redactions": guard.redactions,
+        headers={
+            "X-Trace-Id": trace_ctx.trace_id,
+            "traceparent": trace_ctx.traceparent_header(),
         },
-    }
+    )
 
 
 @app.get("/api/analytics/summary")
@@ -1343,10 +1766,53 @@ async def providers_health(auth: AuthContext = Depends(get_current_auth)):
     return {"circuits": router.get_health_snapshot(workspace_id=auth.workspace_id), "last_tests": router.get_last_tests(auth.workspace_id)}
 
 
+@app.post("/api/routing/simulate")
+async def simulate_routing(req: SimulateRoutingRequest, auth: AuthContext = Depends(get_current_auth)):
+    _assert_tenant_access(req.tenant_id, auth)
+    repo = get_repo()
+    tenant = repo.get_tenant(req.tenant_id, workspace_id=auth.workspace_id)
+    if tenant is None:
+        raise HTTPException(status_code=404, detail="Application not found in your workspace")
+    overrides = _workspace_provider_overrides(repo, auth.workspace_id)
+    return get_router().explain_routing(
+        tenant=tenant,
+        requested_model=req.requested_model,
+        prompt_text=req.prompt,
+        provider_overrides=overrides,
+    )
+
+
 @app.get("/api/mcp/tools")
 async def list_mcp_tools(auth: AuthContext = Depends(get_current_auth)):
     tools = await get_finops_runner().mcp_client.list_tools()
     return {"count": len(tools), "tools": tools}
+
+
+@app.get("/api/finops/summary")
+async def finops_summary(
+    window_days: int = Query(default=30, ge=1, le=365),
+    auth: AuthContext = Depends(get_current_auth),
+):
+    repo = get_repo()
+    if hasattr(repo, "get_finops_overview"):
+        return repo.get_finops_overview(workspace_id=auth.workspace_id, window_days=window_days)
+    return {
+        "workspace_id": auth.workspace_id,
+        "window_days": window_days,
+        "total_daily_budget_usd": 0.0,
+        "total_today_spent_usd": 0.0,
+        "total_active_reserved_usd": 0.0,
+        "total_remaining_budget_usd": 0.0,
+        "window_requests": 0,
+        "window_spend_usd": 0.0,
+        "provider_reported_cost_usd": 0.0,
+        "estimated_cost_usd": 0.0,
+        "unknown_price_requests": 0,
+        "possible_duplicate_requests": 0,
+        "cache_hits": 0,
+        "cache_hit_rate_pct": 0.0,
+        "applications": [],
+    }
 
 
 @app.post("/api/finops/analyze")
@@ -1392,6 +1858,63 @@ async def finops_approve(
     if updated.get("target_missing"):
         raise HTTPException(status_code=409, detail="Target application no longer exists; nothing was changed")
     return updated
+
+
+@app.post("/api/finops/recommendations/{rec_id}/revert")
+async def finops_revert(
+    rec_id: str,
+    req: RevertRecommendationRequest = RevertRecommendationRequest(),
+    auth: AuthContext = Depends(require_roles("owner", "admin")),
+):
+    reverted = await get_finops_runner().revert(
+        rec_id,
+        comment=req.comment,
+        workspace_id=auth.workspace_id,
+        actor_user_id=auth.user_id,
+        actor_email=auth.email,
+    )
+    if not reverted:
+        raise HTTPException(status_code=404, detail="Recommendation not found in your workspace")
+    if reverted.get("not_approved"):
+        raise HTTPException(status_code=409, detail=f"Only approved recommendations can be reverted (status={reverted.get('status')})")
+    if reverted.get("target_missing"):
+        raise HTTPException(status_code=409, detail="Target application no longer exists; nothing was changed")
+    return reverted
+
+
+@app.get("/api/finops/intelligence")
+async def finops_intelligence(
+    window_days: int = Query(default=30, ge=1, le=365),
+    auth: AuthContext = Depends(get_current_auth),
+):
+    repo = get_repo()
+    if hasattr(repo, "get_finops_intelligence"):
+        return repo.get_finops_intelligence(workspace_id=auth.workspace_id, window_days=window_days)
+    return {"workspace_id": auth.workspace_id, "window_days": window_days, "model_comparison": [], "reconciliations": [], "schedule_runs": []}
+
+
+@app.post("/api/finops/reconcile")
+async def finops_reconcile(
+    req: ReconcileRequest = ReconcileRequest(),
+    auth: AuthContext = Depends(require_roles("owner", "admin")),
+):
+    repo = get_repo()
+    overrides = _workspace_provider_overrides(repo, auth.workspace_id)
+    api_key = ""
+    if req.provider == "openai":
+        api_key = str((overrides.get("openai") or {}).get("api_key") or settings.openai_api_key or "")
+    return await reconcile_provider_costs(
+        repo=repo,
+        workspace_id=auth.workspace_id,
+        provider=req.provider,
+        window_days=req.window_days,
+        api_key=api_key,
+    )
+
+
+@app.post("/api/finops/schedule/run")
+async def finops_schedule_run(auth: AuthContext = Depends(require_roles("owner", "admin"))):
+    return await run_scheduled_finops_once(get_finops_runner(), workspace_id=auth.workspace_id)
 
 
 @app.get("/api/analytics/timeseries")
@@ -1568,4 +2091,660 @@ async def list_alerts(auth: AuthContext = Depends(get_current_auth)):
                 "detail": f"Daily spend ${spent:.4f} / ${budget:.2f}",
             })
     return {"count": len(alerts), "alerts": alerts}
+
+
+# ── Milestone 4: Persistent Prompt Management, Versioning, Rollback & Evaluation ──
+
+from app.prompts import extract_prompt_variables, render_prompt_template
+
+
+class CreatePromptTemplateRequest(BaseModel):
+    name: str = Field(..., min_length=2, max_length=120)
+    description: str = Field(default="", max_length=500)
+    environment: Literal["development", "staging", "production"] = "production"
+    model: str = Field(default="auto", min_length=1, max_length=120)
+    content: str = Field(..., min_length=1, max_length=50000)
+    commit_note: str = Field(default="Initial version", max_length=255)
+
+
+class CreatePromptVersionRequest(BaseModel):
+    model: str = Field(default="auto", min_length=1, max_length=120)
+    content: str = Field(..., min_length=1, max_length=50000)
+    commit_note: str = Field(default="", max_length=255)
+    environment: Optional[Literal["development", "staging", "production"]] = None
+
+
+class RollbackPromptRequest(BaseModel):
+    version_number: int = Field(..., ge=1)
+
+
+class RenderPromptRequest(BaseModel):
+    variables: dict[str, Any] = Field(default_factory=dict)
+    version_number: Optional[int] = Field(default=None, ge=1)
+
+
+class ComparePromptRequest(BaseModel):
+    variables: dict[str, Any] = Field(default_factory=dict)
+    model_a: str = Field(default="openai/gpt-oss-120b")
+    model_b: str = Field(default="openai/gpt-oss-20b")
+    version_a: Optional[int] = Field(default=None, ge=1)
+    version_b: Optional[int] = Field(default=None, ge=1)
+
+
+@app.get("/api/prompts")
+async def list_prompts(
+    environment: Optional[Literal["development", "staging", "production"]] = Query(default=None),
+    auth: AuthContext = Depends(get_current_auth),
+):
+    rows = get_repo().list_prompt_templates(workspace_id=auth.workspace_id, environment=environment)
+    return {"count": len(rows), "prompts": rows}
+
+
+@app.post("/api/prompts", status_code=201)
+async def create_prompt(req: CreatePromptTemplateRequest, auth: AuthContext = Depends(require_roles("owner", "admin"))):
+    variables = extract_prompt_variables(req.content)
+    repo = get_repo()
+    tpl = repo.create_prompt_template(
+        workspace_id=auth.workspace_id,
+        name=req.name,
+        description=req.description,
+        environment=req.environment,
+        model=req.model,
+        content=req.content,
+        variables=variables,
+        commit_note=req.commit_note,
+        created_by=auth.user_id,
+    )
+    repo.record_admin_audit(
+        workspace_id=auth.workspace_id,
+        actor_user_id=auth.user_id,
+        actor_email=auth.email,
+        action="prompt.created",
+        resource_type="prompt_template",
+        resource_id=str(tpl["id"]),
+        details={"name": req.name, "environment": req.environment, "variables": variables},
+    )
+    return tpl
+
+
+@app.get("/api/prompts/{template_id}")
+async def get_prompt(template_id: str, auth: AuthContext = Depends(get_current_auth)):
+    tpl = get_repo().get_prompt_template(workspace_id=auth.workspace_id, template_id=template_id)
+    if not tpl:
+        raise HTTPException(status_code=404, detail="Prompt template not found in your workspace")
+    return tpl
+
+
+@app.post("/api/prompts/{template_id}/versions")
+async def add_prompt_version(
+    template_id: str,
+    req: CreatePromptVersionRequest,
+    auth: AuthContext = Depends(require_roles("owner", "admin")),
+):
+    variables = extract_prompt_variables(req.content)
+    repo = get_repo()
+    tpl = repo.create_prompt_version(
+        workspace_id=auth.workspace_id,
+        template_id=template_id,
+        model=req.model,
+        content=req.content,
+        variables=variables,
+        commit_note=req.commit_note,
+        environment=req.environment,
+        created_by=auth.user_id,
+    )
+    if not tpl:
+        raise HTTPException(status_code=404, detail="Prompt template not found in your workspace")
+    repo.record_admin_audit(
+        workspace_id=auth.workspace_id,
+        actor_user_id=auth.user_id,
+        actor_email=auth.email,
+        action="prompt.version_created",
+        resource_type="prompt_template",
+        resource_id=template_id,
+        details={"active_version": tpl["active_version"], "variables": variables},
+    )
+    return tpl
+
+
+@app.post("/api/prompts/{template_id}/rollback")
+async def rollback_prompt(
+    template_id: str,
+    req: RollbackPromptRequest,
+    auth: AuthContext = Depends(require_roles("owner", "admin")),
+):
+    repo = get_repo()
+    tpl = repo.rollback_prompt_version(
+        workspace_id=auth.workspace_id,
+        template_id=template_id,
+        version_number=req.version_number,
+    )
+    if not tpl:
+        raise HTTPException(status_code=404, detail="Prompt template or target version not found in your workspace")
+    repo.record_admin_audit(
+        workspace_id=auth.workspace_id,
+        actor_user_id=auth.user_id,
+        actor_email=auth.email,
+        action="prompt.rolled_back",
+        resource_type="prompt_template",
+        resource_id=template_id,
+        details={"target_version": req.version_number},
+    )
+    return tpl
+
+
+@app.delete("/api/prompts/{template_id}")
+async def delete_prompt(template_id: str, auth: AuthContext = Depends(require_roles("owner", "admin"))):
+    repo = get_repo()
+    ok = repo.delete_prompt_template(workspace_id=auth.workspace_id, template_id=template_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Prompt template not found in your workspace")
+    repo.record_admin_audit(
+        workspace_id=auth.workspace_id,
+        actor_user_id=auth.user_id,
+        actor_email=auth.email,
+        action="prompt.deleted",
+        resource_type="prompt_template",
+        resource_id=template_id,
+    )
+    return {"status": "deleted", "template_id": template_id}
+
+
+@app.post("/api/prompts/{template_id}/render")
+async def render_prompt(template_id: str, req: RenderPromptRequest, auth: AuthContext = Depends(get_current_auth)):
+    tpl = get_repo().get_prompt_template(workspace_id=auth.workspace_id, template_id=template_id)
+    if not tpl:
+        raise HTTPException(status_code=404, detail="Prompt template not found in your workspace")
+    versions = tpl.get("versions") or []
+    target_v = req.version_number or tpl.get("active_version")
+    ver_obj = next((v for v in versions if v["version_number"] == target_v), None)
+    if not ver_obj:
+        raise HTTPException(status_code=404, detail="Prompt version not found")
+    try:
+        rendered = render_prompt_template(
+            ver_obj["content"],
+            variables=req.variables,
+            required_vars=ver_obj.get("variables"),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {
+        "template_id": template_id,
+        "version_number": ver_obj["version_number"],
+        "model": ver_obj["model"],
+        "rendered_prompt": rendered,
+    }
+
+
+@app.post("/api/prompts/{template_id}/compare")
+async def compare_prompt(template_id: str, req: ComparePromptRequest, auth: AuthContext = Depends(get_current_auth)):
+    repo = get_repo()
+    tpl = repo.get_prompt_template(workspace_id=auth.workspace_id, template_id=template_id)
+    if not tpl:
+        raise HTTPException(status_code=404, detail="Prompt template not found in your workspace")
+    versions = tpl.get("versions") or []
+    va = next((v for v in versions if v["version_number"] == (req.version_a or tpl["active_version"])), None)
+    vb = next((v for v in versions if v["version_number"] == (req.version_b or tpl["active_version"])), None)
+    if not va or not vb:
+        raise HTTPException(status_code=404, detail="Comparison version not found")
+    try:
+        prompt_a = render_prompt_template(va["content"], variables=req.variables, required_vars=va.get("variables"))
+        prompt_b = render_prompt_template(vb["content"], variables=req.variables, required_vars=vb.get("variables"))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    router = get_router()
+    overrides = _workspace_provider_overrides(repo, auth.workspace_id)
+    tenants = repo.list_tenants(workspace_id=auth.workspace_id)
+    base_tenant = tenants[0] if tenants else {"workspace_id": auth.workspace_id, "routing_mode": "quality"}
+
+    async def _eval_one(model_id: str, rendered_text: str, ver_num: int) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        try:
+            res = await router.complete_with_fallback(
+                tenant={**base_tenant, "primary_model": model_id, "fallback_model": model_id},
+                requested_model=model_id,
+                messages=[{"role": "user", "content": rendered_text}],
+                temperature=0.2,
+                max_tokens=256,
+                provider_overrides=overrides,
+                workspace_id=auth.workspace_id,
+            )
+            return {
+                "version_number": ver_num,
+                "model": res.get("model_used") or model_id,
+                "provider": res.get("provider") or "",
+                "latency_ms": round((time.perf_counter() - t0) * 1000, 2),
+                "prompt_tokens": res.get("prompt_tokens", 0),
+                "completion_tokens": res.get("completion_tokens", 0),
+                "cost_usd": res.get("cost_usd", 0.0),
+                "content": res.get("content", ""),
+                "error": None,
+            }
+        except Exception as exc:
+            return {
+                "version_number": ver_num,
+                "model": model_id,
+                "latency_ms": round((time.perf_counter() - t0) * 1000, 2),
+                "content": "",
+                "error": str(exc)[:200],
+            }
+
+    res_a, res_b = await asyncio.gather(
+        _eval_one(req.model_a, prompt_a, va["version_number"]),
+        _eval_one(req.model_b, prompt_b, vb["version_number"]),
+    )
+    return {"template_id": template_id, "variant_a": res_a, "variant_b": res_b}
+
+
+# ── Milestone 5: Advanced AI Security & Governance ──
+
+
+class WorkspaceSecurityPolicyRequest(BaseModel):
+    block_injection: bool = True
+    redact_pii: bool = True
+    blocked_categories: list[str] = Field(default_factory=list)
+    allowed_tools: list[str] = Field(default_factory=list)
+    blocked_tools: list[str] = Field(default_factory=lambda: ["exec_shell", "drop_table", "read_env"])
+    disabled_rules: list[str] = Field(default_factory=list)
+
+
+class RetrievalInspectRequest(BaseModel):
+    chunks: list[str] = Field(..., min_length=1, max_length=100)
+
+
+class ToolCallInspectRequest(BaseModel):
+    tool_name: str = Field(..., min_length=1, max_length=120)
+    arguments: Any = Field(default_factory=dict)
+
+
+@app.get("/api/security/policy")
+async def get_security_policy(auth: AuthContext = Depends(get_current_auth)):
+    repo = get_repo()
+    pol = repo.get_workspace_security_policy(auth.workspace_id) if hasattr(repo, "get_workspace_security_policy") else {}
+    return {"workspace_id": auth.workspace_id, "policy": pol}
+
+
+@app.patch("/api/security/policy")
+async def update_security_policy(req: WorkspaceSecurityPolicyRequest, auth: AuthContext = Depends(require_roles("owner", "admin"))):
+    repo = get_repo()
+    saved = repo.update_workspace_security_policy(auth.workspace_id, req.model_dump())
+    repo.record_admin_audit(
+        workspace_id=auth.workspace_id,
+        actor_user_id=auth.user_id,
+        actor_email=auth.email,
+        action="security.policy_updated",
+        resource_type="workspace",
+        resource_id=auth.workspace_id,
+        details=saved,
+    )
+    return {"workspace_id": auth.workspace_id, "policy": saved}
+
+
+@app.get("/api/security/analytics")
+async def security_analytics(auth: AuthContext = Depends(get_current_auth)):
+    repo = get_repo()
+    if hasattr(repo, "get_security_violation_analytics"):
+        return repo.get_security_violation_analytics(auth.workspace_id)
+    return {"workspace_id": auth.workspace_id, "total_events": 0, "blocked_events": 0, "redacted_events": 0, "by_rule": []}
+
+
+@app.post("/api/security/evaluate")
+async def security_evaluate(auth: AuthContext = Depends(require_roles("owner", "admin"))):
+    repo = get_repo()
+    pol = repo.get_workspace_security_policy(auth.workspace_id) if hasattr(repo, "get_workspace_security_policy") else {}
+    return run_adversarial_security_eval(pol)
+
+
+@app.post("/api/security/inspect-retrieval")
+async def security_inspect_retrieval(req: RetrievalInspectRequest, auth: AuthContext = Depends(get_current_auth)):
+    repo = get_repo()
+    pol = repo.get_workspace_security_policy(auth.workspace_id) if hasattr(repo, "get_workspace_security_policy") else {}
+    return inspect_retrieval_chunks(req.chunks, pol)
+
+
+@app.post("/api/security/inspect-tool-call")
+async def security_inspect_tool_call(req: ToolCallInspectRequest, auth: AuthContext = Depends(get_current_auth)):
+    repo = get_repo()
+    pol = repo.get_workspace_security_policy(auth.workspace_id) if hasattr(repo, "get_workspace_security_policy") else {}
+    return inspect_tool_call(req.tool_name, req.arguments, pol)
+
+
+# ── Milestone 6: LLM Observability Endpoints ──
+
+
+@app.get("/api/observability/overview")
+async def observability_overview(
+    window_hours: int = Query(default=24, ge=1, le=720),
+    auth: AuthContext = Depends(get_current_auth),
+):
+    repo = get_repo()
+    if hasattr(repo, "get_observability_overview"):
+        return repo.get_observability_overview(workspace_id=auth.workspace_id, window_hours=window_hours)
+    return {"workspace_id": auth.workspace_id, "window_hours": window_hours, "total_requests": 0, "provider_availability": [], "error_classification": []}
+
+
+@app.get("/api/observability/traces/{request_id}")
+async def observability_trace_detail(request_id: str, auth: AuthContext = Depends(get_current_auth)):
+    repo = get_repo()
+    trace = repo.get_request_trace(workspace_id=auth.workspace_id, request_id=request_id) if hasattr(repo, "get_request_trace") else None
+    if not trace:
+        raise HTTPException(status_code=404, detail="Request trace not found in your workspace")
+    return trace
+
+
+# ── Milestone 7: Model Evaluation & Benchmarking ──
+
+from app.evals import run_model_evaluation
+
+
+class EvalCaseInput(BaseModel):
+    prompt: str = Field(..., min_length=1, max_length=20000)
+    expected_output: str = ""
+    expected_keywords: list[str] = Field(default_factory=list)
+    variables: dict[str, Any] = Field(default_factory=dict)
+
+
+class CreateEvalDatasetRequest(BaseModel):
+    name: str = Field(..., min_length=2, max_length=120)
+    description: str = Field(default="", max_length=500)
+    cases: list[EvalCaseInput] = Field(..., min_length=1, max_length=100)
+
+
+class CreateEvalRunRequest(BaseModel):
+    dataset_id: str
+    models: list[str] = Field(..., min_length=1, max_length=10)
+    prompt_template_id: Optional[str] = None
+    prompt_version: Optional[int] = Field(default=None, ge=1)
+    baseline_run_id: Optional[str] = None
+
+
+@app.get("/api/evals/datasets")
+async def list_eval_datasets(auth: AuthContext = Depends(get_current_auth)):
+    rows = get_repo().list_eval_datasets(auth.workspace_id)
+    return {"count": len(rows), "datasets": rows}
+
+
+@app.post("/api/evals/datasets", status_code=201)
+async def create_eval_dataset(req: CreateEvalDatasetRequest, auth: AuthContext = Depends(require_roles("owner", "admin"))):
+    repo = get_repo()
+    ds = repo.create_eval_dataset(
+        workspace_id=auth.workspace_id,
+        name=req.name,
+        description=req.description,
+        cases=[c.model_dump() for c in req.cases],
+        created_by=auth.user_id,
+    )
+    repo.record_admin_audit(
+        workspace_id=auth.workspace_id,
+        actor_user_id=auth.user_id,
+        actor_email=auth.email,
+        action="eval.dataset_created",
+        resource_type="eval_dataset",
+        resource_id=str(ds["id"]),
+        details={"name": req.name, "case_count": len(req.cases)},
+    )
+    return ds
+
+
+@app.delete("/api/evals/datasets/{dataset_id}")
+async def delete_eval_dataset(dataset_id: str, auth: AuthContext = Depends(require_roles("owner", "admin"))):
+    ok = get_repo().delete_eval_dataset(auth.workspace_id, dataset_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Evaluation dataset not found in your workspace")
+    return {"status": "deleted", "dataset_id": dataset_id}
+
+
+@app.get("/api/evals/runs")
+async def list_eval_runs(auth: AuthContext = Depends(get_current_auth)):
+    rows = get_repo().list_eval_runs(auth.workspace_id)
+    return {"count": len(rows), "runs": rows}
+
+
+@app.post("/api/evals/runs", status_code=201)
+async def create_eval_run(req: CreateEvalRunRequest, auth: AuthContext = Depends(require_roles("owner", "admin"))):
+    repo = get_repo()
+    ds = repo.get_eval_dataset(auth.workspace_id, req.dataset_id)
+    if not ds:
+        raise HTTPException(status_code=404, detail="Evaluation dataset not found in your workspace")
+
+    prompt_content: Optional[str] = None
+    if req.prompt_template_id:
+        tpl = repo.get_prompt_template(auth.workspace_id, req.prompt_template_id)
+        if not tpl:
+            raise HTTPException(status_code=404, detail="Prompt template not found in your workspace")
+        target_v = req.prompt_version or tpl.get("active_version")
+        ver = next((v for v in (tpl.get("versions") or []) if v["version_number"] == target_v), None)
+        if not ver:
+            raise HTTPException(status_code=404, detail="Prompt version not found")
+        prompt_content = str(ver["content"])
+
+    baseline_report: Optional[dict[str, Any]] = None
+    if req.baseline_run_id:
+        base_run = repo.get_eval_run(auth.workspace_id, req.baseline_run_id)
+        if not base_run:
+            raise HTTPException(status_code=404, detail="Baseline eval run not found in your workspace")
+        baseline_report = base_run.get("report")
+
+    overrides = _workspace_provider_overrides(repo, auth.workspace_id)
+    tenants = repo.list_tenants(workspace_id=auth.workspace_id)
+    base_tenant = tenants[0] if tenants else {"workspace_id": auth.workspace_id, "routing_mode": "quality"}
+
+    report, regression_detected = await run_model_evaluation(
+        router=get_router(),
+        workspace_id=auth.workspace_id,
+        base_tenant=base_tenant,
+        dataset=ds,
+        models=req.models,
+        provider_overrides=overrides,
+        prompt_content=prompt_content,
+        baseline_report=baseline_report,
+    )
+    saved = repo.create_eval_run(
+        workspace_id=auth.workspace_id,
+        dataset_id=req.dataset_id,
+        models=req.models,
+        prompt_template_id=req.prompt_template_id,
+        prompt_version=req.prompt_version,
+        baseline_run_id=req.baseline_run_id,
+        regression_detected=regression_detected,
+        report=report,
+        created_by=auth.user_id,
+    )
+    return saved
+
+
+@app.get("/api/evals/runs/{run_id}")
+async def get_eval_run(run_id: str, auth: AuthContext = Depends(get_current_auth)):
+    run = get_repo().get_eval_run(auth.workspace_id, run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="Evaluation run not found in your workspace")
+    return run
+
+
+# ── Milestone 8: Developer & Enterprise Experience (Audit Export, Policy Templates, Org Governance) ──
+
+import csv as _csv
+import io as _io
+
+_POLICY_TEMPLATES: dict[str, dict[str, Any]] = {
+    "strict_enterprise": {
+        "name": "Strict Enterprise Compliance",
+        "description": "Blocks prompt injection, redacts all PII/secrets, enables malware/credential blocks, and enforces 30-day retention.",
+        "security_policy": {
+            "block_injection": True,
+            "redact_pii": True,
+            "blocked_categories": ["malware_exploit", "credential_harvesting"],
+            "blocked_tools": ["exec_shell", "drop_table", "read_env"],
+            "allowed_tools": [],
+            "disabled_rules": [],
+        },
+        "retention_enabled": True,
+        "retention_days": 30,
+    },
+    "cost_saver": {
+        "name": "FinOps Cost Optimizer",
+        "description": "Balances injection/PII safety with 90-day retention for FinOps forecasting.",
+        "security_policy": {
+            "block_injection": True,
+            "redact_pii": True,
+            "blocked_categories": [],
+            "blocked_tools": ["exec_shell", "drop_table"],
+            "allowed_tools": [],
+            "disabled_rules": [],
+        },
+        "retention_enabled": True,
+        "retention_days": 90,
+    },
+    "dev_sandbox": {
+        "name": "Developer Sandbox",
+        "description": "PII redaction and injection protection active with short 7-day log retention.",
+        "security_policy": {
+            "block_injection": True,
+            "redact_pii": True,
+            "blocked_categories": [],
+            "blocked_tools": ["exec_shell"],
+            "allowed_tools": [],
+            "disabled_rules": [],
+        },
+        "retention_enabled": True,
+        "retention_days": 7,
+    },
+}
+
+_ROLE_PERMISSION_MATRIX: dict[str, list[str]] = {
+    "owner": [
+        "workspace:manage",
+        "team:manage",
+        "security_policy:write",
+        "finops:approve",
+        "providers:write",
+        "keys:write",
+        "prompts:write",
+        "evals:write",
+        "telemetry:read",
+    ],
+    "admin": [
+        "security_policy:write",
+        "finops:approve",
+        "providers:write",
+        "keys:write",
+        "prompts:write",
+        "evals:write",
+        "telemetry:read",
+    ],
+    "developer": [
+        "prompts:read",
+        "evals:read",
+        "telemetry:read",
+        "playground:run",
+    ],
+    "viewer": [
+        "telemetry:read",
+    ],
+}
+
+
+class ApplyPolicyTemplateRequest(BaseModel):
+    template_id: Literal["strict_enterprise", "cost_saver", "dev_sandbox"]
+
+
+@app.get("/api/audit-logs/export")
+async def export_audit_logs(
+    format: Literal["json", "csv"] = Query(default="json"),
+    limit: int = Query(default=200, ge=1, le=1000),
+    auth: AuthContext = Depends(get_current_auth),
+):
+    rows = get_repo().list_admin_audit_logs(workspace_id=auth.workspace_id, limit=limit)
+    if format == "csv":
+        buf = _io.StringIO()
+        writer = _csv.DictWriter(
+            buf,
+            fieldnames=["id", "created_at", "actor_email", "action", "resource_type", "resource_id", "details"],
+        )
+        writer.writeheader()
+        for r in rows:
+            writer.writerow(
+                {
+                    "id": r.get("id", ""),
+                    "created_at": r.get("created_at", ""),
+                    "actor_email": r.get("actor_email", ""),
+                    "action": r.get("action", ""),
+                    "resource_type": r.get("resource_type", ""),
+                    "resource_id": r.get("resource_id", ""),
+                    "details": _json.dumps(r.get("details") or {}),
+                }
+            )
+        return Response(
+            content=buf.getvalue(),
+            media_type="text/csv",
+            headers={"Content-Disposition": 'attachment; filename="aegisgate-audit-logs.csv"'},
+        )
+    return Response(
+        content=_json.dumps({"workspace_id": auth.workspace_id, "count": len(rows), "logs": rows}, indent=2, default=str),
+        media_type="application/json",
+        headers={"Content-Disposition": 'attachment; filename="aegisgate-audit-logs.json"'},
+    )
+
+
+@app.get("/api/governance/policy-templates")
+async def list_governance_policy_templates(auth: AuthContext = Depends(get_current_auth)):
+    return {
+        "templates": [{"id": k, **v} for k, v in _POLICY_TEMPLATES.items()],
+    }
+
+
+@app.post("/api/governance/apply-template")
+async def apply_governance_policy_template(
+    req: ApplyPolicyTemplateRequest,
+    auth: AuthContext = Depends(require_roles("owner", "admin")),
+):
+    tpl = _POLICY_TEMPLATES[req.template_id]
+    repo = get_repo()
+    sec = repo.update_workspace_security_policy(auth.workspace_id, tpl["security_policy"]) if hasattr(repo, "update_workspace_security_policy") else tpl["security_policy"]
+    ret = (
+        repo.update_workspace_retention(
+            auth.workspace_id,
+            retention_enabled=bool(tpl["retention_enabled"]),
+            retention_days=int(tpl["retention_days"]),
+        )
+        if hasattr(repo, "update_workspace_retention")
+        else {"retention_enabled": tpl["retention_enabled"], "retention_days": tpl["retention_days"]}
+    )
+    repo.record_admin_audit(
+        workspace_id=auth.workspace_id,
+        actor_user_id=auth.user_id,
+        actor_email=auth.email,
+        action="governance.template_applied",
+        resource_type="workspace",
+        resource_id=auth.workspace_id,
+        details={"template_id": req.template_id},
+    )
+    return {"template_id": req.template_id, "security_policy": sec, "retention": ret}
+
+
+@app.get("/api/governance/roles")
+async def list_governance_roles(auth: AuthContext = Depends(get_current_auth)):
+    return {"current_role": auth.role, "roles": _ROLE_PERMISSION_MATRIX}
+
+
+@app.get("/api/governance/overview")
+async def governance_overview(auth: AuthContext = Depends(get_current_auth)):
+    repo = get_repo()
+    members = repo.list_workspace_members(workspace_id=auth.workspace_id)
+    tenants = repo.list_tenants(workspace_id=auth.workspace_id)
+    keys = repo.list_api_keys(workspace_id=auth.workspace_id)
+    sec = repo.get_workspace_security_policy(auth.workspace_id) if hasattr(repo, "get_workspace_security_policy") else {}
+    ret = repo.get_workspace_retention(auth.workspace_id) if hasattr(repo, "get_workspace_retention") else {"retention_enabled": False, "retention_days": 30}
+    return {
+        "workspace": {"id": auth.workspace_id, "name": auth.workspace_name},
+        "current_role": auth.role,
+        "counts": {
+            "members": len(members),
+            "applications": len(tenants),
+            "active_api_keys": sum(1 for k in keys if k.get("is_active")),
+        },
+        "security_policy": sec,
+        "retention": ret,
+    }
 

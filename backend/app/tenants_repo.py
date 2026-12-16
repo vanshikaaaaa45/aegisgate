@@ -180,6 +180,14 @@ class TenantRepository:
             conn.commit()
         return row
 
+    # ── Account Security (Email Verification, Password Reset, TOTP MFA, Sessions) ──
+
+    # ── FinOps Intelligence (Forecasting, Anomalies, Model Comparison, Reconciliation) ──
+
+    # ── Prompt Management (CRUD, Versioning, Rollback, Environments) ──
+
+    # ── Milestone 5: Workspace Security Policy & Violation Analytics ──
+
     def record_admin_audit(
         self,
         *,
@@ -243,22 +251,27 @@ class TenantRepository:
         fallback_model: str = "openai/gpt-oss-20b",
         fallback_chain: Optional[list[str]] = None,
         routing_mode: str = "auto",
+        routing_weights: Optional[dict[str, float]] = None,
+        routing_rules: Optional[dict[str, str]] = None,
         cache_threshold: float = 0.90,
     ) -> dict[str, Any]:
         raw_key, key_hash, key_prefix = generate_api_key()
         chain_json = _json.dumps(list(fallback_chain) if fallback_chain else [])
+        weights_json = _json.dumps(_json_safe(routing_weights or {}))
+        rules_json = _json.dumps(_json_safe(routing_rules or {}))
         with self._conn_factory() as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     """
                     INSERT INTO tenants (
                         workspace_id, name, api_key_hash, key_prefix, rpm_limit, daily_budget_usd,
-                        primary_model, fallback_model, fallback_chain, routing_mode, cache_threshold
+                        primary_model, fallback_model, fallback_chain, routing_mode,
+                        routing_weights, routing_rules, cache_threshold
                     )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s::jsonb, %s::jsonb, %s)
                     RETURNING id, workspace_id, name, key_prefix, rpm_limit, daily_budget_usd,
                               primary_model, fallback_model, fallback_chain, routing_mode,
-                              cache_threshold, is_active, created_at
+                              routing_weights, routing_rules, cache_threshold, is_active, created_at
                     """,
                     (
                         workspace_id,
@@ -271,6 +284,8 @@ class TenantRepository:
                         fallback_model,
                         chain_json,
                         routing_mode,
+                        weights_json,
+                        rules_json,
                         cache_threshold,
                     ),
                 )
@@ -298,7 +313,8 @@ class TenantRepository:
                     """
                     SELECT t.id, t.workspace_id, t.name, k.key_prefix, t.rpm_limit,
                            t.daily_budget_usd, t.primary_model, t.fallback_model, t.fallback_chain,
-                           t.routing_mode, t.cache_threshold, t.guardrail_policy, t.is_active,
+                           t.routing_mode, t.routing_weights, t.routing_rules,
+                           t.cache_threshold, t.guardrail_policy, t.is_active,
                            k.id AS api_key_id, k.scopes AS key_scopes,
                            k.is_active AS key_is_active, k.expires_at AS key_expires_at
                     FROM api_keys k
@@ -474,6 +490,14 @@ class TenantRepository:
             conn.commit()
         return row
 
+    # ── Account Security (Email Verification, Password Reset, TOTP MFA, Sessions) ──
+
+    # ── FinOps Intelligence (Forecasting, Anomalies, Model Comparison, Reconciliation) ──
+
+    # ── Prompt Management (CRUD, Versioning, Rollback, Environments) ──
+
+    # ── Milestone 5: Workspace Security Policy & Violation Analytics ──
+
     def update_tenant_policy(
         self,
         tenant_id: str,
@@ -485,13 +509,17 @@ class TenantRepository:
         fallback_model: Optional[str] = None,
         fallback_chain: Optional[list[str]] = None,
         routing_mode: Optional[str] = None,
+        routing_weights: Optional[dict[str, float]] = None,
+        routing_rules: Optional[dict[str, str]] = None,
         cache_threshold: Optional[float] = None,
         guardrail_policy: Optional[dict[str, Any]] = None,
     ) -> Optional[dict[str, Any]]:
         ws_filter = "AND workspace_id = %s" if workspace_id else ""
         gp_json = _json.dumps(_json_safe(guardrail_policy)) if guardrail_policy is not None else None
         chain_json = _json.dumps(list(fallback_chain)) if fallback_chain is not None else None
-        params: list[Any] = [rpm_limit, daily_budget_usd, primary_model, fallback_model, chain_json, routing_mode, cache_threshold, gp_json, tenant_id]
+        weights_json = _json.dumps(_json_safe(routing_weights)) if routing_weights is not None else None
+        rules_json = _json.dumps(_json_safe(routing_rules)) if routing_rules is not None else None
+        params: list[Any] = [rpm_limit, daily_budget_usd, primary_model, fallback_model, chain_json, routing_mode, weights_json, rules_json, cache_threshold, gp_json, tenant_id]
         if workspace_id:
             params.append(workspace_id)
         with self._conn_factory() as conn:
@@ -505,13 +533,15 @@ class TenantRepository:
                         fallback_model = COALESCE(%s, fallback_model),
                         fallback_chain = COALESCE(%s::jsonb, fallback_chain),
                         routing_mode = COALESCE(%s, routing_mode),
+                        routing_weights = COALESCE(%s::jsonb, routing_weights),
+                        routing_rules = COALESCE(%s::jsonb, routing_rules),
                         cache_threshold = COALESCE(%s, cache_threshold),
                         guardrail_policy = COALESCE(%s::jsonb, guardrail_policy),
                         updated_at = NOW()
                     WHERE id = %s {ws_filter}
                     RETURNING id, workspace_id, name, key_prefix, rpm_limit, daily_budget_usd,
                               primary_model, fallback_model, fallback_chain, routing_mode,
-                              cache_threshold, guardrail_policy, is_active, updated_at
+                              routing_weights, routing_rules, cache_threshold, guardrail_policy, is_active, updated_at
                     """,
                     tuple(params),
                 )
@@ -777,6 +807,22 @@ class TenantRepository:
                 row = cur.fetchone()
             conn.commit()
         return row
+
+    # ── Account Security (Email Verification, Password Reset, TOTP MFA, Sessions) ──
+
+    # ── Account Security (Email Verification, Password Reset, TOTP MFA, Sessions) ──
+
+    # ── FinOps Intelligence (Forecasting, Anomalies, Model Comparison, Reconciliation) ──
+
+    # ── Prompt Management (CRUD, Versioning, Rollback, Environments) ──
+
+    # ── Milestone 5: Workspace Security Policy & Violation Analytics ──
+
+    # ── FinOps Intelligence (Forecasting, Anomalies, Model Comparison, Reconciliation) ──
+
+    # ── Prompt Management (CRUD, Versioning, Rollback, Environments) ──
+
+    # ── Milestone 5: Workspace Security Policy & Violation Analytics ──
 
     def record_request(
         self,
@@ -1371,6 +1417,14 @@ class TenantRepository:
             conn.commit()
         return row
 
+    # ── Account Security (Email Verification, Password Reset, TOTP MFA, Sessions) ──
+
+    # ── FinOps Intelligence (Forecasting, Anomalies, Model Comparison, Reconciliation) ──
+
+    # ── Prompt Management (CRUD, Versioning, Rollback, Environments) ──
+
+    # ── Milestone 5: Workspace Security Policy & Violation Analytics ──
+
     def remove_workspace_member(self, *, workspace_id: str, user_id: str) -> str:
         """Remove a member from a workspace. Returns 'removed', 'not_found', or 'last_owner'."""
         with self._conn_factory() as conn:
@@ -1453,6 +1507,24 @@ class TenantRepository:
             conn.commit()
         return row
 
+    # ── Account Security (Email Verification, Password Reset, TOTP MFA, Sessions) ──
+
+    # ── FinOps Intelligence (Forecasting, Anomalies, Model Comparison, Reconciliation) ──
+
+    # ── Prompt Management (CRUD, Versioning, Rollback, Environments) ──
+
+    # ── Milestone 5: Workspace Security Policy & Violation Analytics ──
+
+    # ── FinOps Intelligence (Forecasting, Anomalies, Model Comparison, Reconciliation) ──
+
+    # ── Prompt Management (CRUD, Versioning, Rollback, Environments) ──
+
+    # ── Milestone 5: Workspace Security Policy & Violation Analytics ──
+
+    # ── Prompt Management (CRUD, Versioning, Rollback, Environments) ──
+
+    # ── Milestone 5: Workspace Security Policy & Violation Analytics ──
+
     def list_workspace_providers(self, workspace_id: str, include_secrets: bool = False) -> list[dict[str, Any]]:
         cols = "id, workspace_id, provider, key_hint, base_url, is_enabled, updated_at"
         if include_secrets:
@@ -1465,6 +1537,17 @@ class TenantRepository:
                 )
                 rows = cur.fetchall()
         return [_json_safe(dict(r)) for r in rows]
+
+    def delete_workspace_provider(self, workspace_id: str, provider: str) -> bool:
+        with self._conn_factory() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "DELETE FROM workspace_provider_configs WHERE workspace_id = %s AND provider = %s RETURNING id",
+                    (workspace_id, provider.lower().strip()),
+                )
+                row = cur.fetchone()
+            conn.commit()
+        return bool(row)
 
     def get_recommendation(self, rec_id: str, workspace_id: Optional[str] = None) -> Optional[dict[str, Any]]:
         with self._conn_factory() as conn:
@@ -1660,3 +1743,1107 @@ class TenantRepository:
             conn.commit()
         return row
 
+    # ── Account Security (Email Verification, Password Reset, TOTP MFA, Sessions) ──
+
+    # ── FinOps Intelligence (Forecasting, Anomalies, Model Comparison, Reconciliation) ──
+
+    # ── Prompt Management (CRUD, Versioning, Rollback, Environments) ──
+
+    # ── Milestone 5: Workspace Security Policy & Violation Analytics ──
+
+    def get_finops_overview(self, workspace_id: str, window_days: int = 30) -> dict[str, Any]:
+        """Return real workspace FinOps budget utilization, reservation state, and cost-source breakdown."""
+        days = max(1, min(int(window_days), 365))
+        with self._conn_factory() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT
+                        t.id,
+                        t.name,
+                        t.routing_mode,
+                        t.cache_threshold,
+                        t.primary_model,
+                        t.fallback_model,
+                        t.daily_budget_usd,
+                        COALESCE((
+                            SELECT SUM(r.cost_usd)
+                            FROM gateway_requests r
+                            WHERE r.tenant_id = t.id
+                              AND r.created_at >= CURRENT_DATE
+                        ), 0) AS today_spent_usd,
+                        COALESCE((
+                            SELECT SUM(b.reserved_usd)
+                            FROM budget_reservations b
+                            WHERE b.tenant_id = t.id
+                              AND b.status = 'active'
+                              AND b.expires_at > NOW()
+                        ), 0) AS active_reserved_usd
+                    FROM tenants t
+                    WHERE t.workspace_id = %s
+                    ORDER BY t.created_at ASC
+                    """,
+                    (workspace_id,),
+                )
+                app_rows = cur.fetchall()
+
+                cur.execute(
+                    """
+                    SELECT
+                        COUNT(*)::INT AS total_requests,
+                        COALESCE(SUM(r.cost_usd), 0) AS window_spend_usd,
+                        COALESCE(SUM(CASE WHEN r.cost_source = 'provider' THEN r.cost_usd ELSE 0 END), 0) AS provider_reported_cost_usd,
+                        COALESCE(SUM(CASE WHEN r.cost_source != 'provider' THEN r.cost_usd ELSE 0 END), 0) AS estimated_cost_usd,
+                        COALESCE(SUM(CASE WHEN r.price_known = FALSE THEN 1 ELSE 0 END), 0)::INT AS unknown_price_requests,
+                        COALESCE(SUM(CASE WHEN r.possible_duplicate = TRUE THEN 1 ELSE 0 END), 0)::INT AS possible_duplicate_requests,
+                        COALESCE(SUM(CASE WHEN r.cache_hit = TRUE THEN 1 ELSE 0 END), 0)::INT AS cache_hits
+                    FROM gateway_requests r
+                    JOIN tenants t ON t.id = r.tenant_id
+                    WHERE t.workspace_id = %s
+                      AND r.created_at >= NOW() - (%s || ' days')::INTERVAL
+                    """,
+                    (workspace_id, days),
+                )
+                agg = dict(cur.fetchone() or {})
+
+        applications: list[dict[str, Any]] = []
+        total_daily_budget = 0.0
+        total_today_spent = 0.0
+        total_active_reserved = 0.0
+        for row in app_rows:
+            budget = float(row.get("daily_budget_usd") or 0.0)
+            spent = float(row.get("today_spent_usd") or 0.0)
+            reserved = float(row.get("active_reserved_usd") or 0.0)
+            committed = spent + reserved
+            remaining = max(0.0, budget - committed)
+            util_pct = round(min(100.0, (committed / budget) * 100.0), 1) if budget > 0 else 0.0
+            total_daily_budget += budget
+            total_today_spent += spent
+            total_active_reserved += reserved
+            applications.append(
+                {
+                    "tenant_id": str(row["id"]),
+                    "name": row["name"],
+                    "routing_mode": row["routing_mode"],
+                    "cache_threshold": float(row["cache_threshold"]),
+                    "primary_model": row["primary_model"],
+                    "fallback_model": row["fallback_model"],
+                    "daily_budget_usd": round(budget, 6),
+                    "today_spent_usd": round(spent, 6),
+                    "active_reserved_usd": round(reserved, 6),
+                    "remaining_budget_usd": round(remaining, 6),
+                    "utilization_pct": util_pct,
+                }
+            )
+
+        total_reqs = int(agg.get("total_requests") or 0)
+        cache_hits = int(agg.get("cache_hits") or 0)
+        return {
+            "workspace_id": workspace_id,
+            "window_days": days,
+            "total_daily_budget_usd": round(total_daily_budget, 6),
+            "total_today_spent_usd": round(total_today_spent, 6),
+            "total_active_reserved_usd": round(total_active_reserved, 6),
+            "total_remaining_budget_usd": round(max(0.0, total_daily_budget - total_today_spent - total_active_reserved), 6),
+            "window_requests": total_reqs,
+            "window_spend_usd": round(float(agg.get("window_spend_usd") or 0.0), 6),
+            "provider_reported_cost_usd": round(float(agg.get("provider_reported_cost_usd") or 0.0), 6),
+            "estimated_cost_usd": round(float(agg.get("estimated_cost_usd") or 0.0), 6),
+            "unknown_price_requests": int(agg.get("unknown_price_requests") or 0),
+            "possible_duplicate_requests": int(agg.get("possible_duplicate_requests") or 0),
+            "cache_hits": cache_hits,
+            "cache_hit_rate_pct": round((cache_hits / total_reqs) * 100.0, 2) if total_reqs > 0 else 0.0,
+            "applications": applications,
+        }
+
+    def revert_recommendation_atomic(
+        self,
+        *,
+        rec_id: str,
+        workspace_id: str,
+        actor_user_id: Optional[str] = None,
+        actor_email: Optional[str] = None,
+        comment: str = "",
+    ) -> Optional[dict[str, Any]]:
+        """Atomically revert an approved FinOps recommendation back to its before_policy snapshot."""
+        with self._conn_factory() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT * FROM finops_recommendations WHERE id = %s AND workspace_id = %s FOR UPDATE",
+                    (rec_id, workspace_id),
+                )
+                rec = cur.fetchone()
+                if not rec:
+                    conn.rollback()
+                    return None
+                if rec["status"] != "approved":
+                    conn.rollback()
+                    return {"not_approved": True, **_json_safe(dict(rec))}
+
+                before = rec.get("before_policy") or {}
+                target_tid = before.get("tenant_id") or rec.get("tenant_id")
+                if not target_tid:
+                    conn.rollback()
+                    return {"target_missing": True}
+
+                cur.execute(
+                    """
+                    UPDATE tenants
+                    SET routing_mode = COALESCE(%s, routing_mode),
+                        cache_threshold = COALESCE(%s, cache_threshold),
+                        updated_at = NOW()
+                    WHERE id = %s AND workspace_id = %s
+                    RETURNING id, routing_mode, cache_threshold
+                    """,
+                    (before.get("routing_mode"), before.get("cache_threshold"), str(target_tid), workspace_id),
+                )
+                restored = cur.fetchone()
+                if not restored:
+                    conn.rollback()
+                    return {"target_missing": True}
+
+                cur.execute(
+                    """
+                    UPDATE finops_recommendations
+                    SET status = 'reverted',
+                        reverted_at = NOW(),
+                        reverted_by_email = COALESCE(%s, reverted_by_email),
+                        human_comment = COALESCE(NULLIF(%s, ''), human_comment)
+                    WHERE id = %s AND workspace_id = %s
+                    RETURNING *
+                    """,
+                    (actor_email, comment, rec_id, workspace_id),
+                )
+                row = _json_safe(dict(cur.fetchone()))
+                cur.execute(
+                    """
+                    INSERT INTO admin_audit_logs (
+                        workspace_id, actor_user_id, actor_email, action,
+                        resource_type, resource_id, details
+                    )
+                    VALUES (%s, %s, %s, 'finops.recommendation_reverted', 'finops_recommendation', %s, %s::jsonb)
+                    """,
+                    (
+                        workspace_id,
+                        actor_user_id,
+                        actor_email or "",
+                        str(rec_id),
+                        _json.dumps({"comment": comment, "restored_policy": before}),
+                    ),
+                )
+            conn.commit()
+        return row
+
+    # ── Account Security (Email Verification, Password Reset, TOTP MFA, Sessions) ──
+
+    def get_user_by_id(self, user_id: str) -> Optional[dict[str, Any]]:
+        with self._conn_factory() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT id, email, full_name, password_hash, is_active,
+                           email_verified, email_verified_at,
+                           mfa_enabled, mfa_secret_enc, mfa_pending_secret_enc, mfa_verified_at
+                    FROM users
+                    WHERE id = %s
+                    """,
+                    (user_id,),
+                )
+                row = cur.fetchone()
+                return _json_safe(dict(row)) if row else None
+
+    def create_email_verification_token(self, user_id: str, token_hash: str, ttl_seconds: int = 86400) -> None:
+        with self._conn_factory() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO email_verification_tokens (user_id, token_hash, expires_at)
+                    VALUES (%s, %s, NOW() + (%s || ' seconds')::INTERVAL)
+                    """,
+                    (user_id, token_hash, int(ttl_seconds)),
+                )
+            conn.commit()
+
+    def consume_email_verification_token(self, token_hash: str) -> Optional[dict[str, Any]]:
+        with self._conn_factory() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE email_verification_tokens
+                    SET used_at = NOW()
+                    WHERE token_hash = %s
+                      AND used_at IS NULL
+                      AND expires_at > NOW()
+                    RETURNING user_id
+                    """,
+                    (token_hash,),
+                )
+                tok = cur.fetchone()
+                if not tok:
+                    conn.rollback()
+                    return None
+                cur.execute(
+                    """
+                    UPDATE users
+                    SET email_verified = TRUE, email_verified_at = NOW()
+                    WHERE id = %s
+                    RETURNING id, email, full_name, email_verified, email_verified_at
+                    """,
+                    (str(tok["user_id"]),),
+                )
+                user_row = cur.fetchone()
+            conn.commit()
+        return _json_safe(dict(user_row)) if user_row else None
+
+    def create_password_reset_token(self, user_id: str, token_hash: str, ttl_seconds: int = 1800) -> None:
+        with self._conn_factory() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO password_reset_tokens (user_id, token_hash, expires_at)
+                    VALUES (%s, %s, NOW() + (%s || ' seconds')::INTERVAL)
+                    """,
+                    (user_id, token_hash, int(ttl_seconds)),
+                )
+            conn.commit()
+
+    def consume_password_reset_token(self, token_hash: str, new_password_hash: str) -> Optional[str]:
+        with self._conn_factory() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE password_reset_tokens
+                    SET used_at = NOW()
+                    WHERE token_hash = %s
+                      AND used_at IS NULL
+                      AND expires_at > NOW()
+                    RETURNING user_id
+                    """,
+                    (token_hash,),
+                )
+                tok = cur.fetchone()
+                if not tok:
+                    conn.rollback()
+                    return None
+                uid = str(tok["user_id"])
+                cur.execute("UPDATE users SET password_hash = %s WHERE id = %s", (new_password_hash, uid))
+                cur.execute(
+                    """
+                    UPDATE user_sessions
+                    SET revoked_at = NOW()
+                    WHERE user_id = %s AND revoked_at IS NULL
+                    RETURNING token_jti, EXTRACT(EPOCH FROM expires_at)::BIGINT AS exp_ts
+                    """,
+                    (uid,),
+                )
+                for srow in cur.fetchall():
+                    cur.execute(
+                        """
+                        INSERT INTO revoked_tokens (jti, user_id, expires_at)
+                        VALUES (%s, %s, TO_TIMESTAMP(%s))
+                        ON CONFLICT (jti) DO NOTHING
+                        """,
+                        (srow["token_jti"], uid, int(srow["exp_ts"])),
+                    )
+            conn.commit()
+        return uid
+
+    def set_pending_mfa_secret(self, user_id: str, secret_enc: str) -> None:
+        with self._conn_factory() as conn:
+            with conn.cursor() as cur:
+                cur.execute("UPDATE users SET mfa_pending_secret_enc = %s WHERE id = %s", (secret_enc, user_id))
+            conn.commit()
+
+    def enable_mfa(self, user_id: str, recovery_code_hashes: list[str]) -> None:
+        with self._conn_factory() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE users
+                    SET mfa_enabled = TRUE,
+                        mfa_secret_enc = mfa_pending_secret_enc,
+                        mfa_pending_secret_enc = '',
+                        mfa_verified_at = NOW()
+                    WHERE id = %s AND mfa_pending_secret_enc != ''
+                    RETURNING id
+                    """,
+                    (user_id,),
+                )
+                if not cur.fetchone():
+                    conn.rollback()
+                    raise ValueError("No pending MFA setup found")
+                cur.execute("DELETE FROM mfa_recovery_codes WHERE user_id = %s", (user_id,))
+                for chash in recovery_code_hashes:
+                    cur.execute(
+                        "INSERT INTO mfa_recovery_codes (user_id, code_hash) VALUES (%s, %s)",
+                        (user_id, chash),
+                    )
+            conn.commit()
+
+    def disable_mfa(self, user_id: str) -> None:
+        with self._conn_factory() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE users
+                    SET mfa_enabled = FALSE,
+                        mfa_secret_enc = '',
+                        mfa_pending_secret_enc = ''
+                    WHERE id = %s
+                    """,
+                    (user_id,),
+                )
+                cur.execute("DELETE FROM mfa_recovery_codes WHERE user_id = %s", (user_id,))
+            conn.commit()
+
+    def consume_mfa_recovery_code(self, user_id: str, code_hash: str) -> bool:
+        with self._conn_factory() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE mfa_recovery_codes
+                    SET used_at = NOW()
+                    WHERE id = (
+                        SELECT id FROM mfa_recovery_codes
+                        WHERE user_id = %s AND code_hash = %s AND used_at IS NULL
+                        LIMIT 1
+                        FOR UPDATE
+                    )
+                    RETURNING id
+                    """,
+                    (user_id, code_hash),
+                )
+                ok = cur.fetchone() is not None
+            conn.commit()
+        return ok
+
+
+    # ── Milestone 5: Workspace Security Policy & Violation Analytics ──
+
+    def replace_mfa_recovery_codes(self, user_id: str, recovery_code_hashes: list[str]) -> None:
+        with self._conn_factory() as conn:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM mfa_recovery_codes WHERE user_id = %s", (user_id,))
+                for chash in recovery_code_hashes:
+                    cur.execute(
+                        "INSERT INTO mfa_recovery_codes (user_id, code_hash) VALUES (%s, %s)",
+                        (user_id, chash),
+                    )
+            conn.commit()
+
+    def create_user_session(
+        self,
+        *,
+        user_id: str,
+        workspace_id: str,
+        token_jti: str,
+        ip_address: str,
+        user_agent: str,
+        expires_at_ts: int,
+    ) -> dict[str, Any]:
+        with self._conn_factory() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO user_sessions (user_id, workspace_id, token_jti, ip_address, user_agent, expires_at)
+                    VALUES (%s, %s, %s, %s, %s, TO_TIMESTAMP(%s))
+                    RETURNING id, user_id, workspace_id, token_jti, ip_address, user_agent, created_at, expires_at
+                    """,
+                    (user_id, workspace_id, token_jti, ip_address[:64], user_agent[:256], int(expires_at_ts)),
+                )
+                row = _json_safe(dict(cur.fetchone()))
+            conn.commit()
+        return row
+
+    def list_user_sessions(self, user_id: str) -> list[dict[str, Any]]:
+        with self._conn_factory() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT id, workspace_id, token_jti, ip_address, user_agent, created_at, last_seen_at, expires_at
+                    FROM user_sessions
+                    WHERE user_id = %s
+                      AND revoked_at IS NULL
+                      AND expires_at > NOW()
+                    ORDER BY created_at DESC
+                    """,
+                    (user_id,),
+                )
+                return [_json_safe(dict(r)) for r in cur.fetchall()]
+
+    def revoke_user_session(self, user_id: str, session_id: str) -> bool:
+        with self._conn_factory() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE user_sessions
+                    SET revoked_at = NOW()
+                    WHERE id = %s AND user_id = %s AND revoked_at IS NULL
+                    RETURNING token_jti, EXTRACT(EPOCH FROM expires_at)::BIGINT AS exp_ts
+                    """,
+                    (session_id, user_id),
+                )
+                row = cur.fetchone()
+                if not row:
+                    conn.rollback()
+                    return False
+                cur.execute(
+                    """
+                    INSERT INTO revoked_tokens (jti, user_id, expires_at)
+                    VALUES (%s, %s, TO_TIMESTAMP(%s))
+                    ON CONFLICT (jti) DO NOTHING
+                    """,
+                    (row["token_jti"], user_id, int(row["exp_ts"])),
+                )
+            conn.commit()
+        return True
+
+    def revoke_other_user_sessions(self, user_id: str, keep_jti: str) -> int:
+        with self._conn_factory() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE user_sessions
+                    SET revoked_at = NOW()
+                    WHERE user_id = %s AND token_jti != %s AND revoked_at IS NULL
+                    RETURNING token_jti, EXTRACT(EPOCH FROM expires_at)::BIGINT AS exp_ts
+                    """,
+                    (user_id, keep_jti),
+                )
+                rows = cur.fetchall()
+                for row in rows:
+                    cur.execute(
+                        """
+                        INSERT INTO revoked_tokens (jti, user_id, expires_at)
+                        VALUES (%s, %s, TO_TIMESTAMP(%s))
+                        ON CONFLICT (jti) DO NOTHING
+                        """,
+                        (row["token_jti"], user_id, int(row["exp_ts"])),
+                    )
+            conn.commit()
+        return len(rows)
+
+    # ── FinOps Intelligence (Forecasting, Anomalies, Model Comparison, Reconciliation) ──
+
+    def list_active_workspaces(self) -> list[dict[str, Any]]:
+        with self._conn_factory() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT id, name FROM workspaces ORDER BY created_at ASC")
+                return [_json_safe(dict(r)) for r in cur.fetchall()]
+
+    def get_provider_window_spend(self, workspace_id: str, provider: str, window_days: int = 30) -> float:
+        days = max(1, min(int(window_days), 365))
+        with self._conn_factory() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT COALESCE(SUM(r.cost_usd), 0) AS spend_usd
+                    FROM gateway_requests r
+                    JOIN tenants t ON t.id = r.tenant_id
+                    WHERE t.workspace_id = %s
+                      AND r.provider = %s
+                      AND r.created_at >= NOW() - (%s || ' days')::INTERVAL
+                    """,
+                    (workspace_id, provider, days),
+                )
+                row = cur.fetchone() or {}
+        return round(float(row.get("spend_usd") or 0.0), 6)
+
+    def record_finops_reconciliation(
+        self,
+        *,
+        workspace_id: str,
+        provider: str,
+        window_days: int,
+        status: str,
+        aegisgate_cost_usd: float,
+        provider_cost_usd: Optional[float],
+        variance_usd: Optional[float],
+        details: dict[str, Any],
+    ) -> dict[str, Any]:
+        with self._conn_factory() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO finops_reconciliations (
+                        workspace_id, provider, window_days, status,
+                        aegisgate_cost_usd, provider_cost_usd, variance_usd, details
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s::jsonb)
+                    RETURNING *
+                    """,
+                    (
+                        workspace_id,
+                        provider,
+                        int(window_days),
+                        status,
+                        float(aegisgate_cost_usd),
+                        provider_cost_usd,
+                        variance_usd,
+                        _json.dumps(_json_safe(details)),
+                    ),
+                )
+                row = _json_safe(dict(cur.fetchone()))
+            conn.commit()
+        return row
+
+    def record_finops_schedule_run(
+        self,
+        *,
+        workspace_id: str,
+        recommendations_created: int,
+        status: str = "completed",
+        details: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        with self._conn_factory() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO finops_schedule_runs (workspace_id, recommendations_created, status, details)
+                    VALUES (%s, %s, %s, %s::jsonb)
+                    RETURNING *
+                    """,
+                    (workspace_id, int(recommendations_created), status, _json.dumps(_json_safe(details or {}))),
+                )
+                row = _json_safe(dict(cur.fetchone()))
+            conn.commit()
+        return row
+
+    def get_finops_intelligence(self, workspace_id: str, window_days: int = 30) -> dict[str, Any]:
+        from app.finops_agent import compute_finops_intelligence
+
+        days = max(1, min(int(window_days), 365))
+        with self._conn_factory() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT
+                        DATE(r.created_at)::TEXT AS day,
+                        COALESCE(SUM(r.cost_usd), 0) AS spend_usd,
+                        COUNT(*)::INT AS requests
+                    FROM gateway_requests r
+                    JOIN tenants t ON t.id = r.tenant_id
+                    WHERE t.workspace_id = %s
+                      AND r.created_at >= NOW() - (%s || ' days')::INTERVAL
+                    GROUP BY DATE(r.created_at)
+                    ORDER BY DATE(r.created_at) ASC
+                    """,
+                    (workspace_id, days),
+                )
+                daily_rows = [dict(r) for r in cur.fetchall()]
+
+                cur.execute(
+                    """
+                    SELECT
+                        r.model_used AS model,
+                        r.provider AS provider,
+                        COUNT(*)::INT AS requests,
+                        COALESCE(SUM(r.prompt_tokens), 0)::BIGINT AS prompt_tokens,
+                        COALESCE(SUM(r.completion_tokens), 0)::BIGINT AS completion_tokens,
+                        COALESCE(SUM(r.cost_usd), 0) AS cost_usd,
+                        COALESCE(SUM(CASE WHEN r.cache_hit = TRUE THEN 1 ELSE 0 END), 0)::INT AS cache_hits
+                    FROM gateway_requests r
+                    JOIN tenants t ON t.id = r.tenant_id
+                    WHERE t.workspace_id = %s
+                      AND r.created_at >= NOW() - (%s || ' days')::INTERVAL
+                    GROUP BY r.model_used, r.provider
+                    ORDER BY cost_usd DESC
+                    """,
+                    (workspace_id, days),
+                )
+                model_rows = [dict(r) for r in cur.fetchall()]
+
+                cur.execute(
+                    """
+                    SELECT * FROM finops_reconciliations
+                    WHERE workspace_id = %s
+                    ORDER BY created_at DESC
+                    LIMIT 10
+                    """,
+                    (workspace_id,),
+                )
+                recons = [_json_safe(dict(r)) for r in cur.fetchall()]
+
+                cur.execute(
+                    """
+                    SELECT * FROM finops_schedule_runs
+                    WHERE workspace_id = %s
+                    ORDER BY created_at DESC
+                    LIMIT 5
+                    """,
+                    (workspace_id,),
+                )
+                sched_runs = [_json_safe(dict(r)) for r in cur.fetchall()]
+
+        return compute_finops_intelligence(
+            workspace_id=workspace_id,
+            window_days=days,
+            daily_rows=daily_rows,
+            model_rows=model_rows,
+            reconciliations=recons,
+            schedule_runs=sched_runs,
+        )
+
+    # ── Prompt Management (CRUD, Versioning, Rollback, Environments) ──
+
+    def list_prompt_templates(self, workspace_id: str, environment: Optional[str] = None) -> list[dict[str, Any]]:
+        env_filter = "AND pt.environment = %s" if environment else ""
+        params: list[Any] = [workspace_id]
+        if environment:
+            params.append(environment)
+        with self._conn_factory() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"""
+                    SELECT
+                        pt.id, pt.workspace_id, pt.name, pt.description, pt.environment,
+                        pt.active_version, pt.created_at, pt.updated_at,
+                        pv.model AS active_model,
+                        pv.content AS active_content,
+                        pv.variables AS active_variables,
+                        pv.commit_note AS active_commit_note,
+                        (SELECT COUNT(*)::INT FROM prompt_template_versions v WHERE v.template_id = pt.id) AS version_count
+                    FROM prompt_templates pt
+                    LEFT JOIN prompt_template_versions pv
+                      ON pv.template_id = pt.id AND pv.version_number = pt.active_version
+                    WHERE pt.workspace_id = %s {env_filter}
+                    ORDER BY pt.updated_at DESC
+                    """,
+                    tuple(params),
+                )
+                return [_json_safe(dict(r)) for r in cur.fetchall()]
+
+    def get_prompt_template(self, workspace_id: str, template_id: str) -> Optional[dict[str, Any]]:
+        with self._conn_factory() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT * FROM prompt_templates WHERE id = %s AND workspace_id = %s",
+                    (template_id, workspace_id),
+                )
+                tpl = cur.fetchone()
+                if not tpl:
+                    return None
+                cur.execute(
+                    "SELECT * FROM prompt_template_versions WHERE template_id = %s ORDER BY version_number DESC",
+                    (template_id,),
+                )
+                versions = [_json_safe(dict(v)) for v in cur.fetchall()]
+        out = _json_safe(dict(tpl))
+        active = next((v for v in versions if v["version_number"] == out["active_version"]), versions[0] if versions else None)
+        out["active_model"] = active["model"] if active else "auto"
+        out["active_content"] = active["content"] if active else ""
+        out["active_variables"] = active["variables"] if active else []
+        out["versions"] = versions
+        return out
+
+    def create_prompt_template(
+        self,
+        *,
+        workspace_id: str,
+        name: str,
+        description: str = "",
+        environment: str = "production",
+        model: str = "auto",
+        content: str,
+        variables: list[str],
+        commit_note: str = "Initial version",
+        created_by: Optional[str] = None,
+    ) -> dict[str, Any]:
+        with self._conn_factory() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO prompt_templates (workspace_id, name, description, environment, active_version, created_by)
+                    VALUES (%s, %s, %s, %s, 1, %s)
+                    RETURNING id
+                    """,
+                    (workspace_id, name.strip(), description.strip(), environment, created_by),
+                )
+                tid = str(cur.fetchone()["id"])
+                cur.execute(
+                    """
+                    INSERT INTO prompt_template_versions (template_id, version_number, model, content, variables, commit_note, created_by)
+                    VALUES (%s, 1, %s, %s, %s::jsonb, %s, %s)
+                    """,
+                    (tid, model, content, _json.dumps(variables), commit_note, created_by),
+                )
+            conn.commit()
+        return self.get_prompt_template(workspace_id, tid) or {}
+
+    def create_prompt_version(
+        self,
+        *,
+        workspace_id: str,
+        template_id: str,
+        model: str,
+        content: str,
+        variables: list[str],
+        commit_note: str = "",
+        environment: Optional[str] = None,
+        created_by: Optional[str] = None,
+    ) -> Optional[dict[str, Any]]:
+        with self._conn_factory() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT id FROM prompt_templates WHERE id = %s AND workspace_id = %s FOR UPDATE",
+                    (template_id, workspace_id),
+                )
+                if not cur.fetchone():
+                    conn.rollback()
+                    return None
+                cur.execute(
+                    "SELECT COALESCE(MAX(version_number), 0) + 1 AS next_v FROM prompt_template_versions WHERE template_id = %s",
+                    (template_id,),
+                )
+                next_v = int(cur.fetchone()["next_v"])
+                cur.execute(
+                    """
+                    INSERT INTO prompt_template_versions (template_id, version_number, model, content, variables, commit_note, created_by)
+                    VALUES (%s, %s, %s, %s, %s::jsonb, %s, %s)
+                    """,
+                    (template_id, next_v, model, content, _json.dumps(variables), commit_note, created_by),
+                )
+                cur.execute(
+                    """
+                    UPDATE prompt_templates
+                    SET active_version = %s,
+                        environment = COALESCE(%s, environment),
+                        updated_at = NOW()
+                    WHERE id = %s AND workspace_id = %s
+                    """,
+                    (next_v, environment, template_id, workspace_id),
+                )
+            conn.commit()
+        return self.get_prompt_template(workspace_id, template_id)
+
+    def rollback_prompt_version(self, *, workspace_id: str, template_id: str, version_number: int) -> Optional[dict[str, Any]]:
+        with self._conn_factory() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT 1 FROM prompt_template_versions v JOIN prompt_templates t ON t.id = v.template_id "
+                    "WHERE t.id = %s AND t.workspace_id = %s AND v.version_number = %s",
+                    (template_id, workspace_id, int(version_number)),
+                )
+                if not cur.fetchone():
+                    conn.rollback()
+                    return None
+                cur.execute(
+                    "UPDATE prompt_templates SET active_version = %s, updated_at = NOW() WHERE id = %s AND workspace_id = %s",
+                    (int(version_number), template_id, workspace_id),
+                )
+            conn.commit()
+        return self.get_prompt_template(workspace_id, template_id)
+
+    def delete_prompt_template(self, *, workspace_id: str, template_id: str) -> bool:
+        with self._conn_factory() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "DELETE FROM prompt_templates WHERE id = %s AND workspace_id = %s RETURNING id",
+                    (template_id, workspace_id),
+                )
+                ok = cur.fetchone() is not None
+            conn.commit()
+        return ok
+
+    # ── Milestone 5: Workspace Security Policy & Violation Analytics ──
+
+    def get_workspace_security_policy(self, workspace_id: str) -> dict[str, Any]:
+        with self._conn_factory() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT security_policy FROM workspaces WHERE id = %s", (workspace_id,))
+                row = cur.fetchone()
+        return dict((row or {}).get("security_policy") or {})
+
+    def update_workspace_security_policy(self, workspace_id: str, policy: dict[str, Any]) -> dict[str, Any]:
+        with self._conn_factory() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE workspaces
+                    SET security_policy = %s::jsonb
+                    WHERE id = %s
+                    RETURNING security_policy
+                    """,
+                    (_json.dumps(_json_safe(policy)), workspace_id),
+                )
+                row = cur.fetchone()
+            conn.commit()
+        return dict((row or {}).get("security_policy") or {})
+
+    def get_security_violation_analytics(self, workspace_id: str, limit: int = 20) -> dict[str, Any]:
+        with self._conn_factory() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT
+                        COUNT(*)::INT AS total_events,
+                        COALESCE(SUM(CASE WHEN ge.blocked = TRUE THEN 1 ELSE 0 END), 0)::INT AS blocked_events,
+                        COALESCE(SUM(CASE WHEN ge.blocked = FALSE THEN 1 ELSE 0 END), 0)::INT AS redacted_events
+                    FROM guardrail_events ge
+                    JOIN tenants t ON t.id = ge.tenant_id
+                    WHERE t.workspace_id = %s
+                    """,
+                    (workspace_id,),
+                )
+                totals = dict(cur.fetchone() or {})
+                cur.execute(
+                    """
+                    SELECT ge.rule_name, ge.severity, COUNT(*)::INT AS count
+                    FROM guardrail_events ge
+                    JOIN tenants t ON t.id = ge.tenant_id
+                    WHERE t.workspace_id = %s
+                    GROUP BY ge.rule_name, ge.severity
+                    ORDER BY count DESC
+                    LIMIT %s
+                    """,
+                    (workspace_id, int(limit)),
+                )
+                by_rule = [_json_safe(dict(r)) for r in cur.fetchall()]
+        return {
+            "workspace_id": workspace_id,
+            "total_events": int(totals.get("total_events") or 0),
+            "blocked_events": int(totals.get("blocked_events") or 0),
+            "redacted_events": int(totals.get("redacted_events") or 0),
+            "by_rule": by_rule,
+        }
+
+
+    # ── Milestone 6: LLM Observability (Traces, Spans, Error Classification, Availability) ──
+
+    def save_request_trace(self, request_id: str, trace_id: str, trace_spans: list[dict[str, Any]]) -> None:
+        if not request_id:
+            return
+        with self._conn_factory() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE gateway_requests
+                    SET trace_id = %s, trace_spans = %s::jsonb
+                    WHERE request_id = %s
+                    """,
+                    (trace_id, _json.dumps(_json_safe(trace_spans)), request_id),
+                )
+            conn.commit()
+
+    def get_request_trace(self, workspace_id: str, request_id: str) -> Optional[dict[str, Any]]:
+        with self._conn_factory() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT r.*, t.name AS tenant_name
+                    FROM gateway_requests r
+                    JOIN tenants t ON t.id = r.tenant_id
+                    WHERE r.request_id = %s AND t.workspace_id = %s
+                    LIMIT 1
+                    """,
+                    (request_id, workspace_id),
+                )
+                row = cur.fetchone()
+                if not row:
+                    return None
+                cur.execute(
+                    """
+                    SELECT attempt_number, provider, model, outcome, error_class, latency_ms, created_at
+                    FROM gateway_attempts
+                    WHERE request_id = %s
+                    ORDER BY attempt_number ASC
+                    """,
+                    (request_id,),
+                )
+                attempts = [_json_safe(dict(a)) for a in cur.fetchall()]
+        out = _json_safe(dict(row))
+        out["attempts"] = attempts
+        return out
+
+    def get_observability_overview(self, workspace_id: str, window_hours: int = 24) -> dict[str, Any]:
+        hrs = max(1, min(int(window_hours), 720))
+        with self._conn_factory() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT
+                        r.provider,
+                        COUNT(*)::INT AS total_attempts,
+                        COALESCE(SUM(CASE WHEN r.outcome = 'success' THEN 1 ELSE 0 END), 0)::INT AS success_attempts,
+                        COALESCE(AVG(r.latency_ms), 0) AS avg_latency_ms
+                    FROM gateway_attempts r
+                    JOIN tenants t ON t.id = r.tenant_id
+                    WHERE t.workspace_id = %s
+                      AND r.created_at >= NOW() - (%s || ' hours')::INTERVAL
+                    GROUP BY r.provider
+                    ORDER BY total_attempts DESC
+                    """,
+                    (workspace_id, hrs),
+                )
+                prov_rows = cur.fetchall()
+
+                cur.execute(
+                    """
+                    SELECT
+                        COALESCE(NULLIF(r.error_class, ''), 'none') AS error_class,
+                        COUNT(*)::INT AS count
+                    FROM gateway_attempts r
+                    JOIN tenants t ON t.id = r.tenant_id
+                    WHERE t.workspace_id = %s
+                      AND r.outcome != 'success'
+                      AND r.created_at >= NOW() - (%s || ' hours')::INTERVAL
+                    GROUP BY COALESCE(NULLIF(r.error_class, ''), 'none')
+                    ORDER BY count DESC
+                    """,
+                    (workspace_id, hrs),
+                )
+                err_rows = [_json_safe(dict(e)) for e in cur.fetchall()]
+
+                cur.execute(
+                    """
+                    SELECT
+                        COUNT(*)::INT AS total_requests,
+                        COALESCE(SUM(CASE WHEN gr.cache_hit = TRUE THEN 1 ELSE 0 END), 0)::INT AS cache_hits,
+                        COALESCE(SUM(CASE WHEN COALESCE(NULLIF(gr.fallback_reason, ''), '') != '' THEN 1 ELSE 0 END), 0)::INT AS fallback_requests
+                    FROM gateway_requests gr
+                    JOIN tenants t ON t.id = gr.tenant_id
+                    WHERE t.workspace_id = %s
+                      AND gr.created_at >= NOW() - (%s || ' hours')::INTERVAL
+                    """,
+                    (workspace_id, hrs),
+                )
+                req_agg = dict(cur.fetchone() or {})
+
+        provider_availability = []
+        for p in prov_rows:
+            tot = int(p.get("total_attempts") or 0)
+            ok = int(p.get("success_attempts") or 0)
+            provider_availability.append(
+                {
+                    "provider": p["provider"],
+                    "total_attempts": tot,
+                    "success_attempts": ok,
+                    "availability_pct": round((ok / tot) * 100.0, 2) if tot > 0 else 100.0,
+                    "avg_latency_ms": round(float(p.get("avg_latency_ms") or 0.0), 2),
+                }
+            )
+        total_reqs = int(req_agg.get("total_requests") or 0)
+        return {
+            "workspace_id": workspace_id,
+            "window_hours": hrs,
+            "total_requests": total_reqs,
+            "cache_hits": int(req_agg.get("cache_hits") or 0),
+            "cache_misses": max(0, total_reqs - int(req_agg.get("cache_hits") or 0)),
+            "fallback_requests": int(req_agg.get("fallback_requests") or 0),
+            "provider_availability": provider_availability,
+            "error_classification": err_rows,
+        }
+
+    # ── Milestone 7: Model Evaluation Datasets & Benchmark Runs ──
+
+    def list_eval_datasets(self, workspace_id: str) -> list[dict[str, Any]]:
+        with self._conn_factory() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT * FROM eval_datasets WHERE workspace_id = %s ORDER BY created_at DESC",
+                    (workspace_id,),
+                )
+                return [_json_safe(dict(r)) for r in cur.fetchall()]
+
+    def get_eval_dataset(self, workspace_id: str, dataset_id: str) -> Optional[dict[str, Any]]:
+        with self._conn_factory() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT * FROM eval_datasets WHERE id = %s AND workspace_id = %s",
+                    (dataset_id, workspace_id),
+                )
+                row = cur.fetchone()
+                return _json_safe(dict(row)) if row else None
+
+    def create_eval_dataset(
+        self,
+        *,
+        workspace_id: str,
+        name: str,
+        description: str = "",
+        cases: list[dict[str, Any]],
+        created_by: Optional[str] = None,
+    ) -> dict[str, Any]:
+        with self._conn_factory() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO eval_datasets (workspace_id, name, description, cases, created_by)
+                    VALUES (%s, %s, %s, %s::jsonb, %s)
+                    RETURNING *
+                    """,
+                    (workspace_id, name.strip(), description.strip(), _json.dumps(_json_safe(cases)), created_by),
+                )
+                row = _json_safe(dict(cur.fetchone()))
+            conn.commit()
+        return row
+
+    def delete_eval_dataset(self, workspace_id: str, dataset_id: str) -> bool:
+        with self._conn_factory() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "DELETE FROM eval_datasets WHERE id = %s AND workspace_id = %s RETURNING id",
+                    (dataset_id, workspace_id),
+                )
+                ok = cur.fetchone() is not None
+            conn.commit()
+        return ok
+
+    def create_eval_run(
+        self,
+        *,
+        workspace_id: str,
+        dataset_id: str,
+        models: list[str],
+        prompt_template_id: Optional[str],
+        prompt_version: Optional[int],
+        baseline_run_id: Optional[str],
+        regression_detected: bool,
+        report: dict[str, Any],
+        created_by: Optional[str] = None,
+    ) -> dict[str, Any]:
+        with self._conn_factory() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO eval_runs (
+                        workspace_id, dataset_id, models, prompt_template_id, prompt_version,
+                        baseline_run_id, regression_detected, report, created_by
+                    )
+                    VALUES (%s, %s, %s::jsonb, %s, %s, %s, %s, %s::jsonb, %s)
+                    RETURNING *
+                    """,
+                    (
+                        workspace_id,
+                        dataset_id,
+                        _json.dumps(models),
+                        prompt_template_id,
+                        prompt_version,
+                        baseline_run_id,
+                        bool(regression_detected),
+                        _json.dumps(_json_safe(report)),
+                        created_by,
+                    ),
+                )
+                row = _json_safe(dict(cur.fetchone()))
+            conn.commit()
+        return row
+
+    def list_eval_runs(self, workspace_id: str, limit: int = 20) -> list[dict[str, Any]]:
+        with self._conn_factory() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT * FROM eval_runs WHERE workspace_id = %s ORDER BY created_at DESC LIMIT %s",
+                    (workspace_id, int(limit)),
+                )
+                return [_json_safe(dict(r)) for r in cur.fetchall()]
+
+    def get_eval_run(self, workspace_id: str, run_id: str) -> Optional[dict[str, Any]]:
+        with self._conn_factory() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT * FROM eval_runs WHERE id = %s AND workspace_id = %s",
+                    (run_id, workspace_id),
+                )
+                row = cur.fetchone()
+                return _json_safe(dict(row)) if row else None

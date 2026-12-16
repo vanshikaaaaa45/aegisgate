@@ -7,10 +7,11 @@ import hashlib
 import hmac
 import json
 import secrets
+import struct
 import time
 from dataclasses import dataclass
-from typing import Callable, Optional
-from urllib.parse import urlsplit
+from typing import Any, Callable, Optional
+from urllib.parse import quote, urlsplit
 
 from fastapi import Cookie, Depends, Header, HTTPException, Request, status
 
@@ -96,6 +97,8 @@ def decode_access_token(token: str) -> dict:
         if not hmac.compare_digest(expected_sig, actual_sig):
             raise ValueError("Invalid signature")
         payload = json.loads(_b64url_decode(payload_b64).decode("utf-8"))
+        if payload.get("purpose") == "mfa_challenge":
+            raise ValueError("MFA challenge token cannot be used as access token")
         if int(payload.get("exp", 0)) < int(time.time()):
             raise ValueError("Token expired")
         if not payload.get("sub") or not payload.get("workspace_id"):
@@ -106,6 +109,114 @@ def decode_access_token(token: str) -> dict:
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or expired authentication token",
         ) from exc
+
+
+def create_mfa_challenge_token(
+    *,
+    user_id: str,
+    email: str,
+    workspace_id: str,
+    role: str,
+    ttl_seconds: int = 300,
+) -> str:
+    settings = get_settings()
+    now = int(time.time())
+    header = _b64url_encode(json.dumps({"alg": "HS256", "typ": "JWT"}, separators=(",", ":")).encode("utf-8"))
+    payload = _b64url_encode(
+        json.dumps(
+            {
+                "jti": secrets.token_hex(16),
+                "purpose": "mfa_challenge",
+                "sub": str(user_id),
+                "email": email,
+                "workspace_id": str(workspace_id),
+                "role": role,
+                "iat": now,
+                "exp": now + ttl_seconds,
+            },
+            separators=(",", ":"),
+        ).encode("utf-8")
+    )
+    signing_input = f"{header}.{payload}".encode("ascii")
+    sig = hmac.new(settings.jwt_secret.encode("utf-8"), signing_input, hashlib.sha256).digest()
+    return f"{header}.{payload}.{_b64url_encode(sig)}"
+
+
+def decode_mfa_challenge_token(token: str) -> dict[str, Any]:
+    settings = get_settings()
+    try:
+        parts = token.split(".")
+        if len(parts) != 3:
+            raise ValueError("Malformed MFA token")
+        header_b64, payload_b64, sig_b64 = parts
+        signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
+        expected_sig = hmac.new(settings.jwt_secret.encode("utf-8"), signing_input, hashlib.sha256).digest()
+        if not hmac.compare_digest(expected_sig, _b64url_decode(sig_b64)):
+            raise ValueError("Invalid signature")
+        payload = json.loads(_b64url_decode(payload_b64).decode("utf-8"))
+        if payload.get("purpose") != "mfa_challenge":
+            raise ValueError("Not an MFA challenge token")
+        if int(payload.get("exp", 0)) < int(time.time()):
+            raise ValueError("MFA challenge expired")
+        return payload
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired MFA challenge token",
+        ) from exc
+
+
+def hash_security_token(raw: str) -> str:
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def generate_totp_secret() -> str:
+    return base64.b32encode(secrets.token_bytes(20)).decode("ascii").rstrip("=")
+
+
+def _totp_hotp(secret: str, counter: int, digits: int = 6) -> str:
+    padded = secret.strip().upper()
+    padded += "=" * ((8 - len(padded) % 8) % 8)
+    key = base64.b32decode(padded, casefold=True)
+    msg = struct.pack(">Q", counter)
+    digest = hmac.new(key, msg, hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    code_int = (struct.unpack(">I", digest[offset : offset + 4])[0] & 0x7FFFFFFF) % (10 ** digits)
+    return str(code_int).zfill(digits)
+
+
+def totp_code(secret: str, for_time: Optional[int] = None, step: int = 30, digits: int = 6) -> str:
+    ts = int(time.time()) if for_time is None else int(for_time)
+    return _totp_hotp(secret, ts // step, digits=digits)
+
+
+def verify_totp(secret: str, code: str, window: int = 1, step: int = 30, digits: int = 6) -> bool:
+    cleaned = (code or "").strip().replace(" ", "")
+    if not cleaned.isdigit() or len(cleaned) != digits or not secret:
+        return False
+    now_counter = int(time.time()) // step
+    for offset in range(-window, window + 1):
+        expected = _totp_hotp(secret, now_counter + offset, digits=digits)
+        if hmac.compare_digest(expected, cleaned):
+            return True
+    return False
+
+
+def build_totp_uri(secret: str, email: str, issuer: str = "AegisGate") -> str:
+    label = quote(f"{issuer}:{email}")
+    return f"otpauth://totp/{label}?secret={secret}&issuer={quote(issuer)}&algorithm=SHA1&digits=6&period=30"
+
+
+def normalize_recovery_code(code: str) -> str:
+    return (code or "").strip().upper().replace("-", "").replace(" ", "")
+
+
+def generate_recovery_codes(count: int = 8) -> list[str]:
+    codes: list[str] = []
+    for _ in range(count):
+        raw = secrets.token_hex(4).upper()
+        codes.append(f"{raw[:4]}-{raw[4:]}")
+    return codes
 
 
 @dataclass

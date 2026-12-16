@@ -29,12 +29,32 @@ class InMemoryTenantRepo:
         self.reservations: dict[str, dict] = {}
         self.guardrail_events: list[dict] = []
         self.recommendations: dict[str, dict] = {}
+        self.email_verification_tokens: dict[str, dict] = {}
+        self.password_reset_tokens: dict[str, dict] = {}
+        self.mfa_recovery_codes: dict[str, list[dict]] = {}
+        self.user_sessions: dict[str, dict] = {}
+        self.finops_reconciliations: list[dict] = []
+        self.finops_schedule_runs: list[dict] = []
+        self.prompt_templates: dict[str, dict] = {}
+        self.eval_datasets: dict[str, dict] = {}
+        self.eval_runs: dict[str, dict] = {}
 
     def create_user_and_workspace(self, *, email: str, full_name: str, password_hash: str, workspace_name: str):
         uid = str(uuid.uuid4())
         wid = str(uuid.uuid4())
         clean_email = email.strip().lower()
-        user = {"id": uid, "email": clean_email, "full_name": full_name, "password_hash": password_hash, "is_active": True}
+        user = {
+            "id": uid,
+            "email": clean_email,
+            "full_name": full_name,
+            "password_hash": password_hash,
+            "is_active": True,
+            "email_verified": False,
+            "email_verified_at": None,
+            "mfa_enabled": False,
+            "mfa_secret_enc": "",
+            "mfa_pending_secret_enc": "",
+        }
         ws = {"id": wid, "name": workspace_name or "Workspace", "slug": f"ws-{wid[:6]}", "owner_user_id": uid}
         self.users[uid] = user
         self.workspaces[wid] = ws
@@ -115,7 +135,10 @@ class InMemoryTenantRepo:
             "daily_budget_usd": kwargs.get("daily_budget_usd", 10.0),
             "primary_model": kwargs.get("primary_model", "openai/gpt-oss-120b"),
             "fallback_model": kwargs.get("fallback_model", "openai/gpt-oss-20b"),
+            "fallback_chain": kwargs.get("fallback_chain", []),
             "routing_mode": kwargs.get("routing_mode", "auto"),
+            "routing_weights": kwargs.get("routing_weights", {}),
+            "routing_rules": kwargs.get("routing_rules", {}),
             "cache_threshold": kwargs.get("cache_threshold", 0.90),
             "is_active": True,
             "created_at": datetime.now(timezone.utc).isoformat(),
@@ -477,6 +500,94 @@ class InMemoryTenantRepo:
             approved_by_email=actor_email,
         )
 
+    def revert_recommendation_atomic(
+        self,
+        *,
+        rec_id: str,
+        workspace_id: str,
+        actor_user_id=None,
+        actor_email=None,
+        comment: str = "",
+    ):
+        rec = self.recommendations.get(rec_id)
+        if not rec or rec.get("workspace_id") != workspace_id:
+            return None
+        if rec.get("status") != "approved":
+            return {"not_approved": True, **dict(rec)}
+        before = rec.get("before_policy") or {}
+        target_tid = before.get("tenant_id") or rec.get("tenant_id")
+        if not target_tid or not self.get_tenant(str(target_tid), workspace_id=workspace_id):
+            return {"target_missing": True}
+        self.update_tenant_policy(
+            str(target_tid),
+            workspace_id=workspace_id,
+            routing_mode=before.get("routing_mode"),
+            cache_threshold=before.get("cache_threshold"),
+        )
+        rec["status"] = "reverted"
+        rec["reverted_by_email"] = actor_email
+        if comment:
+            rec["human_comment"] = comment
+        self.record_admin_audit(
+            workspace_id=workspace_id,
+            actor_user_id=actor_user_id,
+            actor_email=actor_email or "",
+            action="finops.recommendation_reverted",
+            resource_type="finops_recommendation",
+            resource_id=str(rec_id),
+            details={"comment": comment, "restored_policy": before},
+        )
+        return dict(rec)
+
+    def get_finops_overview(self, workspace_id: str, window_days: int = 30):
+        tids = self._ws_tids(workspace_id) or set()
+        apps = []
+        total_budget = total_spent = total_res = 0.0
+        for tid in tids:
+            t = self.tenants[tid]
+            budget = float(t.get("daily_budget_usd") or 0.0)
+            spent = sum(float(r.get("cost_usd") or 0.0) for r in self.requests if r["tenant_id"] == tid)
+            res = sum(
+                float(b.get("reserved_usd") or 0.0)
+                for b in self.reservations.values()
+                if b["tenant_id"] == tid and b.get("status") == "active"
+            )
+            total_budget += budget
+            total_spent += spent
+            total_res += res
+            apps.append({
+                "tenant_id": tid,
+                "name": t["name"],
+                "routing_mode": t.get("routing_mode"),
+                "cache_threshold": float(t.get("cache_threshold") or 0.9),
+                "primary_model": t.get("primary_model"),
+                "fallback_model": t.get("fallback_model"),
+                "daily_budget_usd": round(budget, 6),
+                "today_spent_usd": round(spent, 6),
+                "active_reserved_usd": round(res, 6),
+                "remaining_budget_usd": round(max(0.0, budget - spent - res), 6),
+                "utilization_pct": round(min(100.0, ((spent + res) / budget) * 100.0), 1) if budget > 0 else 0.0,
+            })
+        reqs = [r for r in self.requests if r["tenant_id"] in tids]
+        hits = sum(1 for r in reqs if r.get("cache_hit"))
+        return {
+            "workspace_id": workspace_id,
+            "window_days": window_days,
+            "total_daily_budget_usd": round(total_budget, 6),
+            "total_today_spent_usd": round(total_spent, 6),
+            "total_active_reserved_usd": round(total_res, 6),
+            "total_remaining_budget_usd": round(max(0.0, total_budget - total_spent - total_res), 6),
+            "window_requests": len(reqs),
+            "window_spend_usd": round(sum(float(r.get("cost_usd") or 0.0) for r in reqs), 6),
+            "provider_reported_cost_usd": round(sum(float(r.get("cost_usd") or 0.0) for r in reqs if r.get("cost_source") == "provider"), 6),
+            "estimated_cost_usd": round(sum(float(r.get("cost_usd") or 0.0) for r in reqs if r.get("cost_source") != "provider"), 6),
+            "unknown_price_requests": sum(1 for r in reqs if r.get("price_known") is False),
+            "possible_duplicate_requests": sum(1 for r in reqs if r.get("possible_duplicate") is True),
+            "cache_hits": hits,
+            "cache_hit_rate_pct": round((hits / len(reqs)) * 100.0, 2) if reqs else 0.0,
+            "applications": apps,
+        }
+
     def get_analytics_summary(self, tenant_id=None, workspace_id=None):
         tids = self._ws_tids(workspace_id)
         rows = [
@@ -503,6 +614,395 @@ class InMemoryTenantRepo:
             return False
         del self.tenants[tenant_id]
         return True
+
+    def get_user_by_id(self, user_id: str):
+        u = self.users.get(user_id)
+        return dict(u) if u else None
+
+    def create_email_verification_token(self, user_id: str, token_hash: str, ttl_seconds: int = 86400) -> None:
+        from time import time as _t
+        self.email_verification_tokens[token_hash] = {"user_id": user_id, "expires_at": _t() + ttl_seconds, "used_at": None}
+
+    def consume_email_verification_token(self, token_hash: str):
+        from time import time as _t
+        tok = self.email_verification_tokens.get(token_hash)
+        if not tok or tok["used_at"] is not None or tok["expires_at"] <= _t():
+            return None
+        tok["used_at"] = _t()
+        u = self.users.get(tok["user_id"])
+        if not u:
+            return None
+        u["email_verified"] = True
+        u["email_verified_at"] = datetime.now(timezone.utc).isoformat()
+        return {k: v for k, v in u.items() if k not in ("password_hash", "mfa_secret_enc", "mfa_pending_secret_enc")}
+
+    def create_password_reset_token(self, user_id: str, token_hash: str, ttl_seconds: int = 1800) -> None:
+        from time import time as _t
+        self.password_reset_tokens[token_hash] = {"user_id": user_id, "expires_at": _t() + ttl_seconds, "used_at": None}
+
+    def consume_password_reset_token(self, token_hash: str, new_password_hash: str):
+        from time import time as _t
+        tok = self.password_reset_tokens.get(token_hash)
+        if not tok or tok["used_at"] is not None or tok["expires_at"] <= _t():
+            return None
+        tok["used_at"] = _t()
+        uid = tok["user_id"]
+        if uid in self.users:
+            self.users[uid]["password_hash"] = new_password_hash
+        for s in self.user_sessions.values():
+            if s["user_id"] == uid and s["revoked_at"] is None:
+                s["revoked_at"] = _t()
+                self.revoked_tokens.add(s["token_jti"])
+        return uid
+
+    def set_pending_mfa_secret(self, user_id: str, secret_enc: str) -> None:
+        if user_id in self.users:
+            self.users[user_id]["mfa_pending_secret_enc"] = secret_enc
+
+    def enable_mfa(self, user_id: str, recovery_code_hashes: list[str]) -> None:
+        u = self.users.get(user_id)
+        if not u or not u.get("mfa_pending_secret_enc"):
+            raise ValueError("No pending MFA setup found")
+        u["mfa_enabled"] = True
+        u["mfa_secret_enc"] = u["mfa_pending_secret_enc"]
+        u["mfa_pending_secret_enc"] = ""
+        self.mfa_recovery_codes[user_id] = [{"code_hash": h, "used_at": None} for h in recovery_code_hashes]
+
+    def disable_mfa(self, user_id: str) -> None:
+        if user_id in self.users:
+            self.users[user_id]["mfa_enabled"] = False
+            self.users[user_id]["mfa_secret_enc"] = ""
+            self.users[user_id]["mfa_pending_secret_enc"] = ""
+        self.mfa_recovery_codes.pop(user_id, None)
+
+    def consume_mfa_recovery_code(self, user_id: str, code_hash: str) -> bool:
+        from time import time as _t
+        for c in self.mfa_recovery_codes.get(user_id, []):
+            if c["code_hash"] == code_hash and c["used_at"] is None:
+                c["used_at"] = _t()
+                return True
+        return False
+
+    def replace_mfa_recovery_codes(self, user_id: str, recovery_code_hashes: list[str]) -> None:
+        self.mfa_recovery_codes[user_id] = [{"code_hash": h, "used_at": None} for h in recovery_code_hashes]
+
+    def create_user_session(self, *, user_id: str, workspace_id: str, token_jti: str, ip_address: str, user_agent: str, expires_at_ts: int):
+        sid = str(uuid.uuid4())
+        row = {
+            "id": sid,
+            "user_id": user_id,
+            "workspace_id": workspace_id,
+            "token_jti": token_jti,
+            "ip_address": ip_address,
+            "user_agent": user_agent,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "last_seen_at": datetime.now(timezone.utc).isoformat(),
+            "expires_at": expires_at_ts,
+            "revoked_at": None,
+        }
+        self.user_sessions[sid] = row
+        return dict(row)
+
+    def list_active_workspaces(self):
+        return [dict(w) for w in self.workspaces.values()]
+
+    def get_provider_window_spend(self, workspace_id: str, provider: str, window_days: int = 30) -> float:
+        tids = self._ws_tids(workspace_id) or set()
+        return round(sum(float(r.get("cost_usd") or 0.0) for r in self.requests if r["tenant_id"] in tids and r.get("provider") == provider), 6)
+
+    def record_finops_reconciliation(self, *, workspace_id: str, provider: str, window_days: int, status: str, aegisgate_cost_usd: float, provider_cost_usd, variance_usd, details: dict):
+        row = {
+            "id": str(uuid.uuid4()),
+            "workspace_id": workspace_id,
+            "provider": provider,
+            "window_days": window_days,
+            "status": status,
+            "aegisgate_cost_usd": aegisgate_cost_usd,
+            "provider_cost_usd": provider_cost_usd,
+            "variance_usd": variance_usd,
+            "details": details,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+        self.finops_reconciliations.insert(0, row)
+        return dict(row)
+
+    def record_finops_schedule_run(self, *, workspace_id: str, recommendations_created: int, status: str = "completed", details=None):
+        row = {
+            "id": str(uuid.uuid4()),
+            "workspace_id": workspace_id,
+            "recommendations_created": recommendations_created,
+            "status": status,
+            "details": details or {},
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+        self.finops_schedule_runs.insert(0, row)
+        return dict(row)
+
+    def get_finops_intelligence(self, workspace_id: str, window_days: int = 30):
+        from app.finops_agent import compute_finops_intelligence
+
+        tids = self._ws_tids(workspace_id) or set()
+        reqs = [r for r in self.requests if r["tenant_id"] in tids]
+        by_day = {}
+        by_model = {}
+        for r in reqs:
+            day = str(r.get("created_at") or "")[:10] or "2026-12-16"
+            d = by_day.setdefault(day, {"day": day, "spend_usd": 0.0, "requests": 0})
+            d["spend_usd"] += float(r.get("cost_usd") or 0.0)
+            d["requests"] += 1
+            key = (str(r.get("model_used") or ""), str(r.get("provider") or ""))
+            m = by_model.setdefault(key, {"model": key[0], "provider": key[1], "requests": 0, "prompt_tokens": 0, "completion_tokens": 0, "cost_usd": 0.0, "cache_hits": 0})
+            m["requests"] += 1
+            m["prompt_tokens"] += int(r.get("prompt_tokens") or 0)
+            m["completion_tokens"] += int(r.get("completion_tokens") or 0)
+            m["cost_usd"] += float(r.get("cost_usd") or 0.0)
+            if r.get("cache_hit"):
+                m["cache_hits"] += 1
+        recons = [r for r in self.finops_reconciliations if r["workspace_id"] == workspace_id][:10]
+        scheds = [s for s in self.finops_schedule_runs if s["workspace_id"] == workspace_id][:5]
+        return compute_finops_intelligence(
+            workspace_id=workspace_id,
+            window_days=window_days,
+            daily_rows=[by_day[k] for k in sorted(by_day)],
+            model_rows=list(by_model.values()),
+            reconciliations=recons,
+            schedule_runs=scheds,
+        )
+
+    def list_prompt_templates(self, workspace_id: str, environment: str | None = None):
+        out = []
+        for t in self.prompt_templates.values():
+            if t["workspace_id"] != workspace_id:
+                continue
+            if environment and t["environment"] != environment:
+                continue
+            versions = t["versions"]
+            active = next((v for v in versions if v["version_number"] == t["active_version"]), versions[0])
+            out.append({
+                "id": t["id"],
+                "workspace_id": workspace_id,
+                "name": t["name"],
+                "description": t["description"],
+                "environment": t["environment"],
+                "active_version": t["active_version"],
+                "active_model": active["model"],
+                "active_content": active["content"],
+                "active_variables": active["variables"],
+                "active_commit_note": active["commit_note"],
+                "version_count": len(versions),
+                "created_at": t["created_at"],
+                "updated_at": t["updated_at"],
+            })
+        return out
+
+    def get_prompt_template(self, workspace_id: str, template_id: str):
+        t = self.prompt_templates.get(template_id)
+        if not t or t["workspace_id"] != workspace_id:
+            return None
+        versions = list(reversed(t["versions"]))
+        active = next((v for v in versions if v["version_number"] == t["active_version"]), versions[0])
+        return {
+            **t,
+            "active_model": active["model"],
+            "active_content": active["content"],
+            "active_variables": active["variables"],
+            "versions": versions,
+        }
+
+    def create_prompt_template(self, *, workspace_id: str, name: str, description: str = "", environment: str = "production", model: str = "auto", content: str, variables: list[str], commit_note: str = "Initial version", created_by=None):
+        tid = str(uuid.uuid4())
+        now = datetime.now(timezone.utc).isoformat()
+        v1 = {
+            "id": str(uuid.uuid4()),
+            "template_id": tid,
+            "version_number": 1,
+            "model": model,
+            "content": content,
+            "variables": variables,
+            "commit_note": commit_note,
+            "created_at": now,
+        }
+        self.prompt_templates[tid] = {
+            "id": tid,
+            "workspace_id": workspace_id,
+            "name": name.strip(),
+            "description": description.strip(),
+            "environment": environment,
+            "active_version": 1,
+            "created_at": now,
+            "updated_at": now,
+            "versions": [v1],
+        }
+        return self.get_prompt_template(workspace_id, tid)
+
+    def create_prompt_version(self, *, workspace_id: str, template_id: str, model: str, content: str, variables: list[str], commit_note: str = "", environment: str | None = None, created_by=None):
+        t = self.prompt_templates.get(template_id)
+        if not t or t["workspace_id"] != workspace_id:
+            return None
+        next_v = max(v["version_number"] for v in t["versions"]) + 1
+        now = datetime.now(timezone.utc).isoformat()
+        t["versions"].append({
+            "id": str(uuid.uuid4()),
+            "template_id": template_id,
+            "version_number": next_v,
+            "model": model,
+            "content": content,
+            "variables": variables,
+            "commit_note": commit_note,
+            "created_at": now,
+        })
+        t["active_version"] = next_v
+        if environment:
+            t["environment"] = environment
+        t["updated_at"] = now
+        return self.get_prompt_template(workspace_id, template_id)
+
+    def rollback_prompt_version(self, *, workspace_id: str, template_id: str, version_number: int):
+        t = self.prompt_templates.get(template_id)
+        if not t or t["workspace_id"] != workspace_id:
+            return None
+        if not any(v["version_number"] == int(version_number) for v in t["versions"]):
+            return None
+        t["active_version"] = int(version_number)
+        t["updated_at"] = datetime.now(timezone.utc).isoformat()
+        return self.get_prompt_template(workspace_id, template_id)
+
+    def delete_prompt_template(self, *, workspace_id: str, template_id: str) -> bool:
+        t = self.prompt_templates.get(template_id)
+        if not t or t["workspace_id"] != workspace_id:
+            return False
+        del self.prompt_templates[template_id]
+        return True
+
+    def get_workspace_security_policy(self, workspace_id: str):
+        ws = self.workspaces.get(workspace_id) or {}
+        return dict(ws.get("security_policy") or {})
+
+    def update_workspace_security_policy(self, workspace_id: str, policy: dict):
+        if workspace_id in self.workspaces:
+            self.workspaces[workspace_id]["security_policy"] = dict(policy)
+        return dict(policy)
+
+    def get_security_violation_analytics(self, workspace_id: str, limit: int = 20):
+        tids = self._ws_tids(workspace_id) or set()
+        evs = [e for e in self.guardrail_events if e.get("tenant_id") in tids]
+        counts = {}
+        for e in evs:
+            key = (e.get("rule_name", "unknown"), e.get("severity", "high"))
+            counts[key] = counts.get(key, 0) + 1
+        by_rule = [{"rule_name": k[0], "severity": k[1], "count": v} for k, v in sorted(counts.items(), key=lambda kv: -kv[1])[:limit]]
+        return {
+            "workspace_id": workspace_id,
+            "total_events": len(evs),
+            "blocked_events": sum(1 for e in evs if e.get("blocked")),
+            "redacted_events": sum(1 for e in evs if not e.get("blocked")),
+            "by_rule": by_rule,
+        }
+
+    def save_request_trace(self, request_id: str, trace_id: str, trace_spans: list[dict]) -> None:
+        for r in self.requests:
+            if r.get("request_id") == request_id:
+                r["trace_id"] = trace_id
+                r["trace_spans"] = list(trace_spans)
+
+    def get_request_trace(self, workspace_id: str, request_id: str):
+        tids = self._ws_tids(workspace_id) or set()
+        for r in self.requests:
+            if r.get("request_id") == request_id and r.get("tenant_id") in tids:
+                return {**r, "attempts": [a for a in getattr(self, "attempts", []) if a.get("request_id") == request_id]}
+        return None
+
+    def get_observability_overview(self, workspace_id: str, window_hours: int = 24):
+        tids = self._ws_tids(workspace_id) or set()
+        reqs = [r for r in self.requests if r.get("tenant_id") in tids]
+        hits = sum(1 for r in reqs if r.get("cache_hit"))
+        return {
+            "workspace_id": workspace_id,
+            "window_hours": window_hours,
+            "total_requests": len(reqs),
+            "cache_hits": hits,
+            "cache_misses": max(0, len(reqs) - hits),
+            "fallback_requests": sum(1 for r in reqs if r.get("fallback_triggered")),
+            "provider_availability": [],
+            "error_classification": [],
+        }
+
+    def list_eval_datasets(self, workspace_id: str):
+        return [dict(d) for d in self.eval_datasets.values() if d["workspace_id"] == workspace_id]
+
+    def get_eval_dataset(self, workspace_id: str, dataset_id: str):
+        d = self.eval_datasets.get(dataset_id)
+        return dict(d) if d and d["workspace_id"] == workspace_id else None
+
+    def create_eval_dataset(self, *, workspace_id: str, name: str, description: str = "", cases: list[dict], created_by=None):
+        did = str(uuid.uuid4())
+        row = {
+            "id": did,
+            "workspace_id": workspace_id,
+            "name": name.strip(),
+            "description": description.strip(),
+            "cases": list(cases),
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+        self.eval_datasets[did] = row
+        return dict(row)
+
+    def delete_eval_dataset(self, workspace_id: str, dataset_id: str) -> bool:
+        d = self.eval_datasets.get(dataset_id)
+        if not d or d["workspace_id"] != workspace_id:
+            return False
+        del self.eval_datasets[dataset_id]
+        return True
+
+    def create_eval_run(self, *, workspace_id: str, dataset_id: str, models: list[str], prompt_template_id=None, prompt_version=None, baseline_run_id=None, regression_detected: bool = False, report: dict = None, created_by=None):
+        rid = str(uuid.uuid4())
+        row = {
+            "id": rid,
+            "workspace_id": workspace_id,
+            "dataset_id": dataset_id,
+            "models": list(models),
+            "prompt_template_id": prompt_template_id,
+            "prompt_version": prompt_version,
+            "baseline_run_id": baseline_run_id,
+            "regression_detected": bool(regression_detected),
+            "report": report or {},
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+        self.eval_runs[rid] = row
+        return dict(row)
+
+    def list_eval_runs(self, workspace_id: str, limit: int = 20):
+        return [dict(r) for r in reversed(list(self.eval_runs.values())) if r["workspace_id"] == workspace_id][:limit]
+
+    def get_eval_run(self, workspace_id: str, run_id: str):
+        r = self.eval_runs.get(run_id)
+        return dict(r) if r and r["workspace_id"] == workspace_id else None
+
+    def list_user_sessions(self, user_id: str):
+        from time import time as _t
+        return [
+            dict(s) for s in self.user_sessions.values()
+            if s["user_id"] == user_id and s["revoked_at"] is None and s["expires_at"] > _t()
+        ]
+
+    def revoke_user_session(self, user_id: str, session_id: str) -> bool:
+        from time import time as _t
+        s = self.user_sessions.get(session_id)
+        if not s or s["user_id"] != user_id or s["revoked_at"] is not None:
+            return False
+        s["revoked_at"] = _t()
+        self.revoked_tokens.add(s["token_jti"])
+        return True
+
+    def revoke_other_user_sessions(self, user_id: str, keep_jti: str) -> int:
+        from time import time as _t
+        count = 0
+        for s in self.user_sessions.values():
+            if s["user_id"] == user_id and s["token_jti"] != keep_jti and s["revoked_at"] is None:
+                s["revoked_at"] = _t()
+                self.revoked_tokens.add(s["token_jti"])
+                count += 1
+        return count
 
 
 def auth_headers_for(client: TestClient, email: str = "owner@aegis.test", ws_name: str = "Test Workspace") -> dict[str, str]:

@@ -1,0 +1,5 @@
+ users | workspaces | prompts | eval_datasets | eval_runs | audit_logs 
+-------+------------+---------+---------------+-----------+------------
+     1 |          1 |       1 |             1 |         1 |          7
+(1 row)
+

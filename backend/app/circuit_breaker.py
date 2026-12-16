@@ -188,6 +188,24 @@ class SharedCircuitBreaker:
             if c.failures >= threshold or c.open_until > 0:
                 c.open_until = now + recovery_seconds
 
+    def get_state(self, key: str) -> str:
+        """Read-only check of the circuit state ('CLOSED', 'OPEN', or 'HALF_OPEN') without consuming a probe."""
+        now = time.time()
+        if self._client is not None:
+            try:
+                data = self._client.hgetall(self._cb_key(key))
+                open_until = float(data.get("open_until") or 0.0)
+                if open_until > now:
+                    return "OPEN"
+                if open_until > 0:
+                    return "HALF_OPEN"
+                return "CLOSED"
+            except Exception:
+                pass
+        with self._lock:
+            c = self._local.get(key)
+            return c.status(now) if c else "CLOSED"
+
     def get_snapshot(self, workspace_id: Optional[str] = None) -> dict[str, dict[str, object]]:
         ws_prefix = f"{workspace_id}:" if workspace_id else ""
         now = time.time()

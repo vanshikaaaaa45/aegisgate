@@ -1,0 +1,201 @@
+[
+  {
+    "milestone": "M1-AccountSecurity",
+    "check": "Unauthorized /api/auth/me rejected (401)",
+    "status_code": 401,
+    "ok": true
+  },
+  {
+    "milestone": "0-Stack",
+    "check": "Frontend index.html",
+    "status_code": 200,
+    "ok": true,
+    "bytes": 593
+  },
+  {
+    "milestone": "0-Stack",
+    "check": "GET /health via Vite proxy",
+    "status_code": 200,
+    "ok": true
+  },
+  {
+    "milestone": "0-Stack",
+    "check": "GET /ready via Vite proxy",
+    "status_code": 200,
+    "ok": true
+  },
+  {
+    "milestone": "M1-AccountSecurity",
+    "check": "Register user & workspace",
+    "status_code": 201,
+    "ok": true
+  },
+  {
+    "milestone": "M1-AccountSecurity",
+    "check": "GET /api/auth/me",
+    "status_code": 200,
+    "ok": true
+  },
+  {
+    "milestone": "M1-AccountSecurity",
+    "check": "Request email verification",
+    "status_code": 200,
+    "ok": true
+  },
+  {
+    "milestone": "M1-AccountSecurity",
+    "check": "Setup TOTP MFA",
+    "status_code": 200,
+    "ok": true
+  },
+  {
+    "milestone": "M1-AccountSecurity",
+    "check": "List active sessions",
+    "status_code": 200,
+    "ok": true
+  },
+  {
+    "milestone": "M2-Routing",
+    "check": "Create app with cost_optimized routing",
+    "status_code": 201,
+    "ok": true
+  },
+  {
+    "milestone": "M2-Routing",
+    "check": "Simulate routing",
+    "status_code": 200,
+    "ok": true
+  },
+  {
+    "milestone": "M3-FinOps",
+    "check": "GET /api/finops/intelligence",
+    "status_code": 200,
+    "ok": true
+  },
+  {
+    "milestone": "M3-FinOps",
+    "check": "POST /api/finops/schedule/run",
+    "status_code": 200,
+    "ok": true
+  },
+  {
+    "milestone": "M3-FinOps",
+    "check": "POST /api/finops/reconcile",
+    "status_code": 200,
+    "ok": true
+  },
+  {
+    "milestone": "M4-Prompts",
+    "check": "Create prompt template",
+    "status_code": 201,
+    "ok": true
+  },
+  {
+    "milestone": "M4-Prompts",
+    "check": "Create v2",
+    "status_code": 200,
+    "ok": true
+  },
+  {
+    "milestone": "M4-Prompts",
+    "check": "Render prompt",
+    "status_code": 200,
+    "ok": true
+  },
+  {
+    "milestone": "M4-Prompts",
+    "check": "Rollback to v1",
+    "status_code": 200,
+    "ok": true
+  },
+  {
+    "milestone": "M4-Prompts",
+    "check": "Cross-workspace prompt access blocked (404)",
+    "status_code": 404,
+    "ok": true
+  },
+  {
+    "milestone": "M5-Security",
+    "check": "Adversarial security evaluate",
+    "status_code": 200,
+    "ok": true
+  },
+  {
+    "milestone": "M5-Security",
+    "check": "Inspect retrieval",
+    "status_code": 200,
+    "ok": true
+  },
+  {
+    "milestone": "M5-Security",
+    "check": "Update security policy",
+    "status_code": 200,
+    "ok": true
+  },
+  {
+    "milestone": "M5-Security",
+    "check": "Inspect tool call",
+    "status_code": 200,
+    "ok": true
+  },
+  {
+    "milestone": "M5-Security",
+    "check": "Security violation analytics",
+    "status_code": 200,
+    "ok": true
+  },
+  {
+    "milestone": "M6-Observability",
+    "check": "GET /api/observability/overview",
+    "status_code": 200,
+    "ok": true
+  },
+  {
+    "milestone": "M6-Observability",
+    "check": "GET /api/requests/recent",
+    "status_code": 200,
+    "ok": true
+  },
+  {
+    "milestone": "M7-Evals",
+    "check": "Create eval dataset",
+    "status_code": 201,
+    "ok": true
+  },
+  {
+    "milestone": "M7-Evals",
+    "check": "List eval datasets",
+    "status_code": 200,
+    "ok": true
+  },
+  {
+    "milestone": "M8-Enterprise",
+    "check": "Apply strict_enterprise policy template",
+    "status_code": 200,
+    "ok": true
+  },
+  {
+    "milestone": "M8-Enterprise",
+    "check": "GET /api/governance/roles",
+    "status_code": 200,
+    "ok": true
+  },
+  {
+    "milestone": "M8-Enterprise",
+    "check": "GET /api/governance/overview",
+    "status_code": 200,
+    "ok": true
+  },
+  {
+    "milestone": "M8-Enterprise",
+    "check": "Export audit logs CSV",
+    "status_code": 200,
+    "ok": true
+  },
+  {
+    "milestone": "M8-Enterprise",
+    "check": "Export audit logs JSON",
+    "status_code": 200,
+    "ok": true
+  }
+]

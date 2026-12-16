@@ -1,0 +1,12 @@
+title = "AegisGate Gitleaks Configuration"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Confirmed synthetic guardrail test fixtures in backend/tests only"
+paths = ['''^backend/tests/''']
+regexes = [
+  '''(sk-(?:proj|svcacct|ant)-|gsk_|xoxb-)(?:1234567890|abcdef1234567890|AbCdEf)''',
+  '''-----BEGIN RSA PRIVATE KEY-----''',
+]

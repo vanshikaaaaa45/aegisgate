@@ -116,3 +116,23 @@ def test_finops_savings_withholds_dollar_estimate_under_50_requests_and_computes
     assert ev_big["projected_savings_usd"] > 0.0
     assert ev_big["is_estimate"] is True
     assert p_big.projected_savings_pct > 0.0
+
+
+def test_output_pii_and_secret_redaction_and_provider_delete(monkeypatch):
+    from app.guardrails import sanitize_output
+
+    redacted, found = sanitize_output("Contact alice@example.com with key gsk_1234567890abcdef1234")
+    assert "alice@example.com" not in redacted
+    assert "gsk_1234567890abcdef1234" not in redacted
+    assert "email" in found and "secret_key" in found
+
+    client, repo, _ = _setup(monkeypatch)
+    hdrs = auth_headers_for(client, email="pdel@aegis.test")
+    # Simulate delete_workspace_provider on repo
+    called = []
+    monkeypatch.setattr(repo, "delete_workspace_provider", lambda ws, prov: called.append((ws, prov)) or True, raising=False)
+    r_del = client.delete("/api/providers/credentials/groq", headers=hdrs)
+    assert r_del.status_code == 200
+    assert r_del.json() == {"status": "deleted", "provider": "groq"}
+    assert len(called) == 1
+    assert any(a["action"] == "provider.credential_deleted" for a in repo.audit_logs)

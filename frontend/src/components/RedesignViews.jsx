@@ -107,8 +107,25 @@ export function RequestTraceDrawer({ log, onClose }) {
             <div className="mono" style={{ fontSize: 11, color: 'var(--muted)', marginTop: 4 }}>
               Source: {log.cost_source || 'estimated'}{log.price_known === false ? ' · unpriced (local)' : ''}{log.possible_duplicate ? ' · possible duplicate' : ''}
             </div>
+            {log.trace_id && (
+              <div className="mono" style={{ fontSize: 11, color: 'var(--cyan)', marginTop: 4 }}>
+                OTel Trace ID: {log.trace_id}
+              </div>
+            )}
           </div>
         </div>
+
+        {Array.isArray(log.trace_spans) && log.trace_spans.length > 0 && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <span className="field-label">OpenTelemetry Spans ({log.trace_spans.length})</span>
+            {log.trace_spans.map((sp) => (
+              <div className="waterfall-step" key={sp.span_id || sp.name}>
+                <span className="mono" style={{ fontSize: 12 }}>{sp.name}</span>
+                <span className="pill pill-cyan mono">{sp.duration_ms}ms</span>
+              </div>
+            ))}
+          </div>
+        )}
 
         {Array.isArray(log.attempts) && log.attempts.length > 0 && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
@@ -513,8 +530,11 @@ export function RedesignedRoutingFallback({ tenants, circuits, apiKey, onUpdateP
 
   const strategies = [
     ['auto', 'Auto (Smart)', 'Routes complex prompts to primary, simple prompts to fast tier.'],
-    ['cost', 'Cost Optimized', 'Always prefers fast, low-cost tier first.'],
-    ['quality', 'Max Quality', 'Always routes to highest-capability primary model.'],
+    ['cost', 'Cost Optimized', 'Ranks healthy candidates by lowest registry token cost.'],
+    ['quality', 'Max Quality', 'Always routes to highest-capability primary model first.'],
+    ['latency', 'Latency-Aware', 'Selects the healthy model with lowest observed EMA latency.'],
+    ['weighted', 'Weighted Split', 'Distributes traffic across models by configured weights.'],
+    ['task', 'Task-Based', 'Classifies summarization, coding, reasoning, and general tasks.'],
   ];
 
   return (

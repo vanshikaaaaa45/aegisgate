@@ -42,6 +42,15 @@ class ApproveRecommendationRequest(BaseModel):
     comment: str = Field(default="", max_length=500)
 
 
+class RevertRecommendationRequest(BaseModel):
+    comment: str = Field(default="", max_length=500)
+
+
+class ReconcileRequest(BaseModel):
+    provider: Literal["openai", "groq", "ollama"] = "openai"
+    window_days: int = Field(default=30, ge=1, le=365)
+
+
 class FinOpsState(TypedDict, total=False):
     thread_id: str
     tenant_id: Optional[str]
@@ -390,4 +399,255 @@ class FinOpsRunner:
             actor_user_id=actor_user_id,
             actor_email=actor_email,
         )
+
+    async def revert(
+        self,
+        rec_id: str,
+        comment: str = "",
+        workspace_id: Optional[str] = None,
+        actor_user_id: Optional[str] = None,
+        actor_email: Optional[str] = None,
+    ) -> Optional[dict[str, Any]]:
+        return self.repo.revert_recommendation_atomic(
+            rec_id=rec_id,
+            workspace_id=workspace_id or "",
+            actor_user_id=actor_user_id,
+            actor_email=actor_email,
+            comment=comment,
+        )
+
+
+def compute_finops_intelligence(
+    *,
+    workspace_id: str,
+    window_days: int,
+    daily_rows: list[dict[str, Any]],
+    model_rows: list[dict[str, Any]],
+    reconciliations: list[dict[str, Any]],
+    schedule_runs: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Compute anomaly detection, cost forecasting, model comparison, and cache savings analytics."""
+    import math
+    from app.pricing import calculate_cost_usd
+
+    spends = [float(r.get("spend_usd") or 0.0) for r in daily_rows]
+    total_reqs = sum(int(r.get("requests") or 0) for r in daily_rows)
+    total_spend = round(sum(spends), 6)
+    sample_days = len(spends)
+
+    # 1. Anomaly detection (latest day vs prior historical days)
+    anomaly_detected = False
+    z_score = 0.0
+    ratio_to_mean = 1.0
+    baseline_mean = 0.0
+    today_spend = spends[-1] if spends else 0.0
+    if len(spends) >= 4:
+        prior = spends[:-1]
+        baseline_mean = sum(prior) / len(prior)
+        variance = sum((x - baseline_mean) ** 2 for x in prior) / len(prior)
+        stddev = math.sqrt(variance)
+        if stddev > 0:
+            z_score = round((today_spend - baseline_mean) / stddev, 2)
+        if baseline_mean > 0:
+            ratio_to_mean = round(today_spend / baseline_mean, 2)
+        if (stddev > 0 and z_score >= 2.0) or (baseline_mean > 0 and ratio_to_mean >= 2.5):
+            anomaly_detected = True
+
+    # 2. Cost forecasting (weighted recent daily average)
+    daily_avg = round(total_spend / sample_days, 6) if sample_days > 0 else 0.0
+    forecast_7d = round(daily_avg * 7.0, 4)
+    forecast_30d = round(daily_avg * 30.0, 4)
+
+    # 3. Model cost comparison & savings analysis
+    model_comparison: list[dict[str, Any]] = []
+    total_cache_hits = 0
+    for row in model_rows:
+        mod = str(row.get("model") or "")
+        prov = str(row.get("provider") or "")
+        reqs = int(row.get("requests") or 0)
+        p_tok = int(row.get("prompt_tokens") or 0)
+        c_tok = int(row.get("completion_tokens") or 0)
+        cost = float(row.get("cost_usd") or 0.0)
+        hits = int(row.get("cache_hits") or 0)
+        total_cache_hits += hits
+        alt_fast_cost = calculate_cost_usd("openai/gpt-oss-20b", p_tok, c_tok) if mod != "openai/gpt-oss-20b" else cost
+        model_comparison.append(
+            {
+                "model": mod,
+                "provider": prov,
+                "requests": reqs,
+                "tokens": p_tok + c_tok,
+                "cost_usd": round(cost, 6),
+                "avg_cost_per_request_usd": round(cost / reqs, 6) if reqs > 0 else 0.0,
+                "cache_hits": hits,
+                "potential_savings_vs_fast_usd": round(max(0.0, cost - alt_fast_cost), 6),
+            }
+        )
+
+    # 4. Cache hit-rate and cost-savings analytics
+    cache_misses = max(0, total_reqs - total_cache_hits)
+    avg_miss_cost = (total_spend / cache_misses) if cache_misses > 0 else 0.0
+    est_cache_savings = round(total_cache_hits * avg_miss_cost, 6)
+
+    return {
+        "workspace_id": workspace_id,
+        "window_days": window_days,
+        "total_requests": total_reqs,
+        "total_spend_usd": total_spend,
+        "anomaly": {
+            "anomaly_detected": anomaly_detected,
+            "today_spend_usd": round(today_spend, 6),
+            "baseline_mean_usd": round(baseline_mean, 6),
+            "z_score": z_score,
+            "ratio_to_mean": ratio_to_mean,
+            "sample_days": sample_days,
+            "severity": "high" if z_score >= 3.0 or ratio_to_mean >= 3.0 else ("medium" if anomaly_detected else "normal"),
+        },
+        "forecast": {
+            "is_forecast": True,
+            "sample_days": sample_days,
+            "daily_avg_usd": daily_avg,
+            "forecast_7d_usd": forecast_7d,
+            "forecast_30d_usd": forecast_30d,
+        },
+        "cache_analytics": {
+            "cache_hits": total_cache_hits,
+            "cache_misses": cache_misses,
+            "cache_hit_rate_pct": round((total_cache_hits / total_reqs) * 100.0, 2) if total_reqs > 0 else 0.0,
+            "avg_miss_cost_usd": round(avg_miss_cost, 6),
+            "estimated_cache_savings_usd": est_cache_savings,
+        },
+        "model_comparison": model_comparison,
+        "reconciliations": reconciliations,
+        "schedule_runs": schedule_runs,
+    }
+
+
+async def reconcile_provider_costs(
+    *,
+    repo: TenantRepository,
+    workspace_id: str,
+    provider: str,
+    window_days: int = 30,
+    api_key: str = "",
+    transport_fn: Optional[Callable[[str, dict[str, Any], dict[str, str]], Awaitable[dict[str, Any]]]] = None,
+) -> dict[str, Any]:
+    """Reconcile AegisGate recorded spend against provider billing API where supported."""
+    aegis_spend = repo.get_provider_window_spend(workspace_id, provider, window_days=window_days)
+    if provider != "openai":
+        return repo.record_finops_reconciliation(
+            workspace_id=workspace_id,
+            provider=provider,
+            window_days=window_days,
+            status="unsupported",
+            aegisgate_cost_usd=aegis_spend,
+            provider_cost_usd=None,
+            variance_usd=None,
+            details={"reason": f"Provider '{provider}' does not expose a live cost reconciliation API."},
+        )
+    if not api_key.strip():
+        return repo.record_finops_reconciliation(
+            workspace_id=workspace_id,
+            provider=provider,
+            window_days=window_days,
+            status="unconfigured",
+            aegisgate_cost_usd=aegis_spend,
+            provider_cost_usd=None,
+            variance_usd=None,
+            details={"reason": "No OpenAI API/Admin key configured for billing reconciliation."},
+        )
+
+    start_ts = int(time.time()) - (int(window_days) * 86400)
+    url = f"https://api.openai.com/v1/organization/costs?start_time={start_ts}&limit=31"
+    headers = {"Authorization": f"Bearer {api_key.strip()}"}
+    try:
+        if transport_fn is not None:
+            payload = await transport_fn(url, {"start_time": start_ts}, headers)
+        else:
+            from app.url_guard import build_safe_async_client
+
+            async with await build_safe_async_client(url, timeout=15.0) as client:
+                resp = await client.get(url, headers=headers)
+                if resp.status_code in (401, 403, 404):
+                    return repo.record_finops_reconciliation(
+                        workspace_id=workspace_id,
+                        provider=provider,
+                        window_days=window_days,
+                        status="error",
+                        aegisgate_cost_usd=aegis_spend,
+                        provider_cost_usd=None,
+                        variance_usd=None,
+                        details={"http_status": resp.status_code, "reason": "OpenAI key lacks organization billing scope or endpoint unavailable."},
+                    )
+                resp.raise_for_status()
+                payload = resp.json()
+
+        total_provider = 0.0
+        for bucket in payload.get("data") or []:
+            for res in bucket.get("results") or []:
+                amt = res.get("amount") or {}
+                total_provider += float(amt.get("value") or 0.0)
+        total_provider = round(total_provider, 6)
+        variance = round(total_provider - aegis_spend, 6)
+        return repo.record_finops_reconciliation(
+            workspace_id=workspace_id,
+            provider=provider,
+            window_days=window_days,
+            status="reconciled",
+            aegisgate_cost_usd=aegis_spend,
+            provider_cost_usd=total_provider,
+            variance_usd=variance,
+            details={"buckets": len(payload.get("data") or [])},
+        )
+    except Exception as exc:
+        return repo.record_finops_reconciliation(
+            workspace_id=workspace_id,
+            provider=provider,
+            window_days=window_days,
+            status="error",
+            aegisgate_cost_usd=aegis_spend,
+            provider_cost_usd=None,
+            variance_usd=None,
+            details={"reason": str(exc)[:300]},
+        )
+
+
+async def run_scheduled_finops_once(runner: FinOpsRunner, workspace_id: Optional[str] = None) -> dict[str, Any]:
+    """Run automated FinOps analysis across all or one workspace."""
+    workspaces = [{"id": workspace_id}] if workspace_id else (
+        runner.repo.list_active_workspaces() if hasattr(runner.repo, "list_active_workspaces") else []
+    )
+    total_created = 0
+    for ws in workspaces:
+        wid = str(ws["id"])
+        tenants = runner.repo.list_tenants(workspace_id=wid)
+        created_for_ws = 0
+        for t in tenants:
+            tid = str(t["id"])
+            rec = await runner.analyze(tenant_id=tid, workspace_id=wid)
+            if rec and not rec.get("deduplicated"):
+                created_for_ws += 1
+        total_created += created_for_ws
+        if hasattr(runner.repo, "record_finops_schedule_run"):
+            runner.repo.record_finops_schedule_run(
+                workspace_id=wid,
+                recommendations_created=created_for_ws,
+                status="completed",
+                details={"tenants_scanned": len(tenants)},
+            )
+    return {"workspaces_scanned": len(workspaces), "recommendations_created": total_created}
+
+
+async def run_scheduled_finops_loop(runner: FinOpsRunner, interval_seconds: int) -> None:
+    """Periodic advisory-locked FinOps analysis background loop."""
+    if interval_seconds <= 0:
+        return
+    while True:
+        await asyncio.sleep(interval_seconds)
+        try:
+            lock_acquired = runner.repo.try_advisory_lock(8842102) if hasattr(runner.repo, "try_advisory_lock") else True
+            if lock_acquired:
+                await run_scheduled_finops_once(runner)
+        except Exception as exc:
+            logger.warning("Scheduled FinOps analysis failed: %s", exc)
 

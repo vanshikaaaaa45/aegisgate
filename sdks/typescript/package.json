@@ -1,0 +1,8 @@
+{
+  "name": "@aegisgate/sdk",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "./index.mjs",
+  "types": "./index.d.ts",
+  "description": "Official JavaScript/TypeScript SDK for AegisGate LLM Gateway & FinOps Control Plane"
+}
