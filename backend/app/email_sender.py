@@ -20,6 +20,9 @@ def send_email_sync(settings: Any, *, to_email: str, subject: str, body_text: st
     password = str(getattr(settings, "smtp_password", "") or "")
     sender = str(getattr(settings, "smtp_from", "") or "noreply@aegisgate.local").strip()
     mode = str(getattr(settings, "smtp_use_tls", "starttls") or "starttls").strip().lower()
+    is_prod = getattr(settings, "is_production", lambda: False)()
+    if is_prod and mode not in ("starttls", "ssl"):
+        raise RuntimeError("Plaintext SMTP is forbidden in production; set SMTP_USE_TLS=starttls or ssl")
 
     msg = EmailMessage()
     msg["From"] = sender

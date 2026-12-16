@@ -172,6 +172,7 @@ _router: Optional[ProviderRouter] = None
 _limiter: Optional[SlidingWindowRateLimiter] = None
 _cache: Optional[SemanticCache] = None
 _finops: Optional[FinOpsRunner] = None
+_background_tasks: list[asyncio.Task[Any]] = []
 
 
 def get_repo() -> TenantRepository:
@@ -224,10 +225,13 @@ async def on_startup() -> None:
     try:
         if settings.auto_migrate:
             ensure_schema()
-        asyncio.get_running_loop().create_task(run_sweeper_loop(get_repo(), interval_seconds=60, stale_seconds=300))
+        loop = asyncio.get_running_loop()
+        _background_tasks.append(loop.create_task(run_sweeper_loop(get_repo(), interval_seconds=60, stale_seconds=300)))
         if settings.finops_auto_analyze_interval_seconds > 0:
-            asyncio.get_running_loop().create_task(
-                run_scheduled_finops_loop(get_finops_runner(), interval_seconds=settings.finops_auto_analyze_interval_seconds)
+            _background_tasks.append(
+                loop.create_task(
+                    run_scheduled_finops_loop(get_finops_runner(), interval_seconds=settings.finops_auto_analyze_interval_seconds)
+                )
             )
     except Exception as exc:
         logger.error("Database startup initialization failed: %s", exc)
@@ -238,6 +242,11 @@ async def on_startup() -> None:
 @app.on_event("shutdown")
 async def on_shutdown() -> None:
     global _router
+    for task in list(_background_tasks):
+        task.cancel()
+    if _background_tasks:
+        await asyncio.gather(*_background_tasks, return_exceptions=True)
+        _background_tasks.clear()
     if _router is not None and hasattr(_router, "aclose"):
         try:
             await _router.aclose()

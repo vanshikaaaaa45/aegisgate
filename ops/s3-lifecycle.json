@@ -1,0 +1,14 @@
+{
+  "Rules": [
+    {
+      "ID": "aegisgate-postgres-backup-retention",
+      "Status": "Enabled",
+      "Filter": {
+        "Prefix": "postgres/"
+      },
+      "Expiration": {
+        "Days": 14
+      }
+    }
+  ]
+}

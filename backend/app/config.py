@@ -97,6 +97,10 @@ class Settings(BaseSettings):
                 )
             if self.allow_dev_mock_mode:
                 raise RuntimeError("FATAL: ALLOW_DEV_MOCK_MODE cannot be enabled in production/staging.")
+            if self.smtp_host.strip() and self.smtp_use_tls.strip().lower() not in ("starttls", "ssl"):
+                raise RuntimeError(
+                    "FATAL: SMTP_USE_TLS must be 'starttls' or 'ssl' in production/staging; plaintext SMTP is forbidden."
+                )
 
 
 @lru_cache

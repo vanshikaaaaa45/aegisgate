@@ -265,3 +265,24 @@ def test_smtp_email_delivery_and_prod_guard(monkeypatch):
     assert len(sent) == 2
     assert sent[0]["to"] == "smtp_user@aegis.test"
     assert sent[1]["to"] == "smtp_user@aegis.test"
+
+
+def test_smtp_plaintext_rejected_in_production(monkeypatch):
+    import pytest as _pytest
+    from app.config import Settings
+    from app.email_sender import send_email_sync
+
+    cfg = Settings(
+        app_env="production",
+        jwt_secret="x" * 32,
+        credential_encryption_key="y" * 32,
+        metrics_token="z" * 16,
+        database_url="postgresql://aegis:strong_pg_pass@localhost:5434/aegisgate",
+        redis_url="redis://:strong_redis_pass@localhost:6381/0",
+        smtp_host="smtp.example.com",
+        smtp_use_tls="none",
+    )
+    with _pytest.raises(RuntimeError, match="SMTP_USE_TLS"):
+        cfg.validate_security_config()
+    with _pytest.raises(RuntimeError, match="Plaintext SMTP"):
+        send_email_sync(cfg, to_email="a@example.com", subject="s", body_text="b")

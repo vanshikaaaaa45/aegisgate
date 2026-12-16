@@ -23,6 +23,9 @@
     }
 
     handle @backend {
+        request_body {
+            max_size 2MB
+        }
         reverse_proxy backend:8002 {
             header_up X-Real-IP {remote_host}
         }

@@ -20,6 +20,10 @@ services:
       - redis-server
       - --appendonly
       - "yes"
+      - --maxmemory
+      - 200mb
+      - --maxmemory-policy
+      - volatile-lru
       - --requirepass
       - ${REDIS_PASSWORD:?REDIS_PASSWORD is required}
     environment:
