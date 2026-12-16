@@ -286,3 +286,34 @@ def test_smtp_plaintext_rejected_in_production(monkeypatch):
         cfg.validate_security_config()
     with _pytest.raises(RuntimeError, match="Plaintext SMTP"):
         send_email_sync(cfg, to_email="a@example.com", subject="s", body_text="b")
+
+
+def test_dns_pinning_fails_closed_when_backend_unavailable(monkeypatch):
+    import httpx
+    import pytest as _pytest
+    from app import url_guard
+
+    monkeypatch.setattr(url_guard, "validate_provider_base_url", lambda url, allow_private=False: ["93.184.216.34"])
+
+    class _NoPoolTransport:
+        pass
+
+    monkeypatch.setattr(httpx, "AsyncHTTPTransport", _NoPoolTransport)
+    with _pytest.raises(ValueError, match="DNS pinning backend unavailable"):
+        url_guard.build_safe_async_client("https://api.example.com/v1", allow_private=False)
+
+
+def test_ready_returns_503_when_migrations_pending(monkeypatch):
+    from app import db as db_mod
+    from unittest.mock import MagicMock
+
+    client, _ = _setup(monkeypatch)
+    fake_conn = MagicMock()
+    fake_conn.__enter__.return_value = fake_conn
+    fake_conn.__exit__.return_value = False
+    monkeypatch.setattr(db_mod, "get_db_conn", lambda: fake_conn)
+    monkeypatch.setattr(db_mod, "check_migrations_applied", lambda: (False, "pending migrations: 1"))
+    monkeypatch.setattr(main_module, "check_redis_health", lambda: (True, "connected"))
+    r = client.get("/ready")
+    assert r.status_code == 503
+    assert r.json()["database"] == "unavailable"

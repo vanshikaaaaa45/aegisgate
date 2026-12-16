@@ -6,10 +6,27 @@ import argparse
 import asyncio
 import logging
 
-from app.db import ensure_schema
+from app.db import ensure_schema, get_db_conn
 from app.tenants_repo import TenantRepository
 
 logger = logging.getLogger("aegisgate.sweeper")
+
+
+def _reconcile_with_lock(repo: TenantRepository, stale_seconds: int) -> int:
+    if not isinstance(repo, TenantRepository):
+        return repo.reconcile_stuck_requests(stale_seconds)
+    with get_db_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT pg_try_advisory_lock(84729104) AS locked")
+            row = cur.fetchone()
+            locked = bool(row["locked"] if isinstance(row, dict) else row[0])
+            if not locked:
+                return 0
+            try:
+                return repo.reconcile_stuck_requests(stale_seconds)
+            finally:
+                cur.execute("SELECT pg_advisory_unlock(84729104)")
+                conn.commit()
 
 
 async def run_sweeper_loop(
@@ -22,7 +39,7 @@ async def run_sweeper_loop(
     tick = 0
     while True:
         try:
-            count = await asyncio.to_thread(repo.reconcile_stuck_requests, stale_seconds)
+            count = await asyncio.to_thread(_reconcile_with_lock, repo, stale_seconds)
             if count:
                 logger.warning("Reconciled %d stale submitted gateway_requests", count)
             if tick % 10 == 0 and hasattr(repo, "run_retention_cleanup"):

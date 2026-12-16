@@ -1,0 +1,17 @@
+# Alertmanager notification routing template for AegisGate.
+# Replace the webhook/email receiver URLs with your environment's endpoints before starting Alertmanager.
+global:
+  resolve_timeout: 5m
+
+route:
+  group_by: ["alertname", "severity"]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+  receiver: aegisgate-ops
+
+receivers:
+  - name: aegisgate-ops
+    webhook_configs:
+      - url: "${ALERTMANAGER_WEBHOOK_URL:-http://127.0.0.1:9095/alerts}"
+        send_resolved: true

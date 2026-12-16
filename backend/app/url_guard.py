@@ -106,6 +106,7 @@ def build_safe_async_client(url: str, *, allow_private: bool, timeout: float = 2
     if pinned_ips:
         hostname = urlsplit(url).hostname or ""
         pool = getattr(transport, "_pool", None)
-        if pool is not None and hasattr(pool, "_network_backend"):
-            pool._network_backend = _PinnedNetworkBackend(pool._network_backend, hostname, pinned_ips[0])
+        if pool is None or not hasattr(pool, "_network_backend"):
+            raise ValueError("DNS pinning backend unavailable on HTTPX transport; refusing unpinned provider connection")
+        pool._network_backend = _PinnedNetworkBackend(pool._network_backend, hostname, pinned_ips[0])
     return httpx.AsyncClient(timeout=timeout, follow_redirects=False, transport=transport)

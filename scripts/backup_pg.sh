@@ -28,16 +28,10 @@ else
   shasum -a 256 "$OUT_FILE" > "${OUT_FILE}.sha256"
 fi
 
-# Off-instance upload and S3 lifecycle retention if configured
+# Off-instance upload (bucket lifecycle retention should be configured once via ops/s3-lifecycle.json)
 if [ -n "$S3_BUCKET" ]; then
   aws s3 cp "$OUT_FILE" "s3://${S3_BUCKET}/postgres/$(basename "$OUT_FILE")" --sse AES256
   aws s3 cp "${OUT_FILE}.sha256" "s3://${S3_BUCKET}/postgres/$(basename "$OUT_FILE").sha256" --sse AES256
-  LIFECYCLE_JSON="$(mktemp)"
-  cat > "$LIFECYCLE_JSON" <<EOF
-{"Rules":[{"ID":"aegisgate-postgres-backup-retention","Status":"Enabled","Filter":{"Prefix":"postgres/"},"Expiration":{"Days":${RETENTION_DAYS}}}]}
-EOF
-  aws s3api put-bucket-lifecycle-configuration --bucket "$S3_BUCKET" --lifecycle-configuration "file://${LIFECYCLE_JSON}"
-  rm -f "$LIFECYCLE_JSON"
 fi
 
 # Prune old local backups

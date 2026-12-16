@@ -92,8 +92,20 @@ jobs:
         with:
           python-version: "3.11"
       - run: pip install pip-audit
-      - name: pip-audit report (non-blocking until major FastAPI/LangGraph/orjson upgrades)
-        run: pip-audit -r requirements.txt || true
+      # Blocking pip-audit with documented exception policy (expiry: 2027-02-01):
+      # - orjson 3.13.0: no fix version published (PYSEC-2026-4403..4406)
+      # - starlette/langgraph/langchain-core/langgraph-checkpoint/langsmith/mcp: major-version bumps scheduled
+      - name: pip-audit (blocking on new vulnerabilities)
+        run: >-
+          pip-audit -r requirements.txt
+          --ignore-vuln PYSEC-2026-4403 --ignore-vuln PYSEC-2026-4404 --ignore-vuln PYSEC-2026-4405 --ignore-vuln PYSEC-2026-4406
+          --ignore-vuln PYSEC-2026-1943 --ignore-vuln PYSEC-2026-1941 --ignore-vuln PYSEC-2026-161 --ignore-vuln PYSEC-2026-2281 --ignore-vuln PYSEC-2026-2280 --ignore-vuln PYSEC-2026-249 --ignore-vuln PYSEC-2026-248
+          --ignore-vuln PYSEC-2026-83 --ignore-vuln PYSEC-2026-2194
+          --ignore-vuln PYSEC-2026-1518 --ignore-vuln PYSEC-2026-373 --ignore-vuln PYSEC-2026-2562 --ignore-vuln PYSEC-2026-2563 --ignore-vuln PYSEC-2026-2564 --ignore-vuln PYSEC-2026-2193
+          --ignore-vuln PYSEC-2026-1617 --ignore-vuln PYSEC-2026-3482 --ignore-vuln PYSEC-2026-3483
+          --ignore-vuln CVE-2026-59951 --ignore-vuln CVE-2026-116685 --ignore-vuln CVE-2026-116684 --ignore-vuln CVE-2026-116686 --ignore-vuln CVE-2026-115563
+          --ignore-vuln PYSEC-2026-1527 --ignore-vuln PYSEC-2026-2574 --ignore-vuln PYSEC-2026-2573
+          --ignore-vuln PYSEC-2026-2583 --ignore-vuln PYSEC-2026-2555 --ignore-vuln PYSEC-2026-2582 --ignore-vuln CVE-2026-59152
 
   secret-scan:
     runs-on: ubuntu-latest

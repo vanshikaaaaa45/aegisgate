@@ -34,7 +34,7 @@ Teams running LLM-powered applications across multiple models and providers need
 - **Reverse Proxy (`proxy/Caddyfile`):** Caddy 2.8.4 terminates TLS in production and sets `Strict-Transport-Security`, `X-Content-Type-Options`, `Referrer-Policy`, `Content-Security-Policy`, and `frame-ancestors 'none'`. Only ports `80` and `443` are published in production.
 - **Frontend (`frontend/`):** React 18 + Vite 5 single-page control plane served by Nginx (non-root on port `8080`) in production.
 - **Backend (`backend/`):** FastAPI + Uvicorn (non-root) serving the OpenAI-compatible data plane (`/v1/chat/completions`), control-plane `/api/*` routes, `/health`, `/ready`, `/metrics`, and FastMCP FinOps tools.
-- **PostgreSQL 16:** Stores workspaces, users, MFA/sessions, applications, encrypted provider credentials, hashed API keys, budget reservations, gateway requests/attempts, prompts, evaluations, and audit logs. Migrations (`001`–`018`) are applied automatically via `schema_migrations`.
+- **PostgreSQL 16:** Stores workspaces, users, MFA/sessions, applications, encrypted provider credentials, hashed API keys, budget reservations, gateway requests/attempts, prompts, evaluations, and audit logs. Migrations (`001`–`018`) are tracked in `schema_migrations` (`AUTO_MIGRATE=true` in local dev; `AUTO_MIGRATE=false` in production Compose, applied explicitly via `python -m app.migrate`).
 - **Redis 7 (AOF enabled):** Stores sliding-window rate limits, distributed circuit breaker state, and response cache entries. Required authentication (`--requirepass`) is enforced in production.
 
 ---
@@ -127,7 +127,7 @@ Open `http://localhost:5174` (Vite proxies `/api`, `/v1`, `/health`, `/ready`, a
 
 ## 8. Configuration
 
-See [.env.example](file:///Users/vanshikachauhan/Desktop/AI_ENGINEER/aegisgate-release/.env.example) for the full template. Key variables:
+See [.env.example](.env.example) for the full template. Key variables:
 
 | Variable | Purpose | Production Requirement |
 |---|---|---|

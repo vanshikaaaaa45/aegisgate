@@ -42,7 +42,7 @@ from app.auth import (
 )
 
 from app.config import get_settings
-from app.db import check_db_health, check_redis_health, ensure_schema
+from app.db import check_db_health, check_migrations_applied, check_redis_health, close_db_pool, ensure_schema
 from app.finops_agent import (
     AnalyzeRequest,
     ApproveRecommendationRequest,
@@ -252,6 +252,7 @@ async def on_shutdown() -> None:
             await _router.aclose()
         except Exception as exc:
             logger.warning("Router shutdown close warning: %s", exc)
+    close_db_pool()
     logger.info("AegisGate shutdown complete")
 
 

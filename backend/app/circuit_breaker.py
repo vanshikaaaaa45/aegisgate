@@ -39,6 +39,7 @@ local cb_key = KEYS[1]
 local probe_key = KEYS[2]
 redis.call('HSET', cb_key, 'failures', 0, 'open_until', 0)
 redis.call('HINCRBY', cb_key, 'total_successes', 1)
+redis.call('EXPIRE', cb_key, 604800)
 redis.call('DEL', probe_key)
 return 1
 """
@@ -56,6 +57,7 @@ local open_until = tonumber(redis.call('HGET', cb_key, 'open_until') or '0')
 if failures >= threshold or open_until > 0 then
     redis.call('HSET', cb_key, 'open_until', tostring(now + recovery))
 end
+redis.call('EXPIRE', cb_key, 604800)
 redis.call('DEL', probe_key)
 return failures
 """
