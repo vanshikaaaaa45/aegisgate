@@ -1,144 +1,201 @@
-# AegisGate: LLM Gateway and FinOps Control Plane
+# AegisGate
 
-An OpenAI-compatible gateway that sits between client applications and LLM providers (Groq, OpenAI, Ollama). It authenticates API keys, applies guardrails, enforces rate limits and daily budgets, caches responses, routes with fallback, records every request, and includes a LangGraph advisor that proposes routing-policy changes for a human to approve.
+AegisGate is a self-hosted, OpenAI-compatible **LLM Gateway and FinOps Control Plane** built with FastAPI, React, PostgreSQL, and Redis. It sits between client applications and LLM providers (OpenAI, Groq, and workspace-registered Ollama) to enforce budgets, route across fallback chains, protect prompts and outputs, trace requests, and manage workspace governance.
 
-> **Status: portfolio project.** Core behaviour is verified by automated tests against real PostgreSQL and Redis. Live calls to Groq/OpenAI have **not** been verified in the current release (see [Verification status](#verification-status)). Not production-ready: see [Known limitations](#known-limitations).
+---
 
-## Request flow
+## 1. Project Overview
 
+Teams running LLM-powered applications across multiple models and providers need consistent controls over spend, reliability, security, and observability without duplicating gateway logic in every service. AegisGate provides:
+
+- A unified `POST /v1/chat/completions` gateway (streaming and non-streaming) with explicit model registry validation, per-application fallback chains, and Redis-backed circuit breakers.
+- Durable budget reservations under PostgreSQL row locks (`budget_reservations`) with crash-recovery reconciliation (`app/sweeper.py`).
+- Multi-tenant workspace isolation, role-based access control (`owner`, `admin`, `developer`, `viewer`), and FinOps human-in-the-loop (HITL) optimization workflows.
+
+---
+
+## 2. Key Features
+
+- **Unified OpenAI-Compatible Gateway:** Single `POST /v1/chat/completions` endpoint supporting non-streaming and SSE streaming responses across OpenAI, Groq, and workspace-registered Ollama models via an explicit model registry (`app/model_registry.py`), plus an interactive **API Playground** with streaming support.
+- **Intelligent Routing & Resilience:** Cost-aware, latency-aware, weighted, task-based, and provider-health routing strategies; per-application primary/fallback chains with `gateway_attempts` attempt logs; HTTP error classification (`400`/`401`/`403`/`404`/`429`/`5xx`/timeout); Redis Lua distributed circuit breakers; and a **Live Policy & Failover Tester**.
+- **Applications, Budgets & Durable Cost Accounting:** Per-application monthly budgets and sliding-window rate limits, row-locked budget reservations (`budget_reservations`), durable request lifecycle (`reserved → submitted → completed/failed → reconciled`), crash-recovery reconciliation (`app/sweeper.py`), and estimated vs. actual cost tracking.
+- **FinOps Center & HITL Optimization:** Daily/hourly spend charts, provider and model cost breakdown, 7-day and 30-day spend forecasting, anomaly detection, provider cost reconciliation records, LangGraph-based optimization recommendations with stale-state-protected human-in-the-loop (HITL) approve/reject/revert workflows, and workspace-scoped FastMCP FinOps tools.
+- **Response Caching & Data Privacy:** Exact-match Redis + local response caching by default (with optional lexical similarity and hash-only prompt storage), per-workspace data retention policies, PostgreSQL advisory-locked cleanup, and manual privacy purges that clear prompt previews, guardrail events, and cached workspace entries.
+- **AI Security & Guardrails Studio:** Layered prompt-injection detection (including untrusted client `system` messages), retrieval-chunk and tool-call authorization inspection, Luhn-checked PII and secret redaction across non-streaming and SSE streaming responses (`StreamingSanitizer`), connect-time SSRF validation (DNS pinning, redirect blocking, private/metadata IP blocking), workspace security policies, violation analytics, and an 8-case adversarial self-test suite.
+- **Observability, Request Explorer & Alerts:** Command Center KPIs, auto-refreshing **Live Activity** feed, **Request Explorer** with latency phase waterfalls, routing reasons, fallback history, W3C `trace_id` spans (`app/otel.py`), P50/P95/P99 latency & throughput **Analytics**, token-protected Prometheus `/metrics` with bounded labels, `ops/prometheus.yml` + `ops/alerts.yml`, and **Audit & Alerts** with CSV/JSON audit log exports.
+- **Model Catalog, Provider Management & Benchmarking:** Model catalog inspection, per-workspace AES-encrypted provider credentials (with custom `base_url` validation, enable/disable/delete, and live connection tests), plus **Model Evaluation & Benchmarking** datasets, multi-model quality/latency/cost runs, and regression detection.
+- **Prompt Management:** Persistent prompt templates with immutable versioning, rollback, `{{variable}}` validation and rendering, environment filtering, A/B prompt comparison, and one-click loading into the API Playground.
+- **Authentication, Access Control & SDKs:** Registration, account + IP login throttling (`TRUSTED_PROXIES`), email verification, password reset, TOTP MFA with single-use recovery codes, revocable active sessions, scoped/expiring SHA-256 API keys (create, rotate, revoke), multi-workspace switching, **Team & Access** RBAC (`owner`, `admin`, `developer`, `viewer`), workspace policy templates (`strict_enterprise`, `cost_saver`, `dev_sandbox`), role-permission matrix, and native **Python** (`sdks/python/`) and **TypeScript/JS** (`sdks/typescript/`) SDKs. *(Note: email verification and password reset issue `dev_token` in non-production environments; production requires an external SMTP/email integration.)*
+
+---
+
+## 3. Architecture
+
+- **Reverse Proxy (`proxy/Caddyfile`):** Caddy 2.8.4 terminates TLS in production and sets `Strict-Transport-Security`, `X-Content-Type-Options`, `Referrer-Policy`, `Content-Security-Policy`, and `frame-ancestors 'none'`. Only ports `80` and `443` are published in production.
+- **Frontend (`frontend/`):** React 18 + Vite 5 single-page control plane served by Nginx (non-root on port `8080`) in production.
+- **Backend (`backend/`):** FastAPI + Uvicorn (non-root) serving the OpenAI-compatible data plane (`/v1/chat/completions`), control-plane `/api/*` routes, `/health`, `/ready`, `/metrics`, and FastMCP FinOps tools.
+- **PostgreSQL 16:** Stores workspaces, users, MFA/sessions, applications, encrypted provider credentials, hashed API keys, budget reservations, gateway requests/attempts, prompts, evaluations, and audit logs. Migrations (`001`–`018`) are applied automatically via `schema_migrations`.
+- **Redis 7 (AOF enabled):** Stores sliding-window rate limits, distributed circuit breaker state, and response cache entries. Required authentication (`--requirepass`) is enforced in production.
+
+---
+
+## 4. Technology Stack
+
+- **Backend:** Python 3.11, FastAPI, Uvicorn, Pydantic v2, Psycopg 3, Redis-py, HTTPX, Prometheus Client
+- **Frontend:** React 18, Vite 5, Lucide React
+- **Data & Infrastructure:** PostgreSQL 16, Redis 7, Docker Compose, Caddy 2.8.4, Nginx
+- **SDKs & CI:** Python (`httpx`), TypeScript/ESM (`fetch`), Pytest, GitHub Actions (`pytest`, `vite build`, `gitleaks`, `pip-audit`, `npm audit`)
+
+---
+
+## 5. Project Structure
+
+```text
+aegisgate-release/
+├── backend/
+│   ├── app/                  # FastAPI app, routing, guardrails, FinOps, prompts, evals, OTel, sweeper
+│   ├── migrations/           # Ordered SQL migrations (001_schema.sql .. 018_model_evals_benchmarks.sql)
+│   └── tests/                # Unit tests and live PostgreSQL/Redis integration tests
+├── frontend/
+│   ├── public/               # Static assets (favicon.svg)
+│   └── src/components/       # Control plane views, auth/onboarding, charts
+├── sdks/
+│   ├── python/               # aegisgate-sdk (sync + async clients)
+│   └── typescript/           # @aegisgate/sdk (ESM + .d.ts)
+├── ops/                      # Prometheus scrape config and alert rules
+├── proxy/                    # Caddyfile for production TLS and security headers
+├── scripts/                  # Production Compose port-isolation check (check_compose_prod.py)
+├── evidence/                 # Browser/API verification report and redacted screenshots
+├── docker-compose.yml        # Base services (internal network, no DB/Redis host ports)
+├── docker-compose.override.yml # Local dev port mappings
+└── docker-compose.prod.yml   # Production overrides (secrets, Redis auth, Caddy proxy, resource limits)
 ```
-Client → API key auth → Guardrails → Rate limit (Redis) → Daily budget check
-       → Response cache (Redis) → Budget reservation → Router + circuit breaker
-       → Provider (Groq / OpenAI / Ollama) → Response → Usage + cost record → Request Explorer
-```
 
-## What is implemented
+---
 
-| Area | Behaviour |
-| :--- | :--- |
-| Auth | Workspace users (scrypt passwords, HS256 JWT, server-side logout revocation), roles `owner`/`admin`/`developer`, last-owner protection (race-safe) |
-| API keys | Stored as SHA-256 hashes in `api_keys`; scopes, expiry, revoke, rotate. Revoked, expired or wrong-scope keys get 401/403 |
-| Provider credentials | Per workspace, AES-GCM encrypted with `CREDENTIAL_ENCRYPTION_KEY`; never returned by the API. A workspace that sets a custom `base_url` must supply its own key; the operator's global key is only sent to the official endpoints |
-| Guardrails | Regex prompt-injection rules (incl. base64-wrapped) and PII/secret redaction. Heuristic, not a security boundary |
-| Rate limiting | Redis Lua sliding window per application. Fails closed in production |
-| Budgets | Daily USD cap per application. Atomic reservation (row lock + single-snapshot read) before each upstream call, released on failure |
-| Cache | **Exact match** on prompt + model + generation params + routing policy + prior turns, scoped per application. Optional lexical-similarity mode (off by default; see limitations) |
-| Routing | `auto` / `cost` / `quality` using per-application primary and fallback models; circuit breaker per workspace/provider/model |
-| Streaming | Real upstream SSE passthrough. A stream that ends without a terminal marker is recorded as an error; interrupted or abandoned streams are still billed at the estimated cost |
-| Observability | Request log (PostgreSQL), Prometheus `/metrics`, latency percentiles computed in SQL |
-| FinOps advisor | LangGraph graph + 5 FastMCP tools read workspace/application telemetry and store a recommendation as `awaiting_approval`. Approval is one PostgreSQL transaction: policy update + decision + audit row, safe against concurrent approvals |
-| Frontend | React console: register/login, applications, API keys (create/revoke), provider setup and connection test, playground, request explorer, FinOps approval |
+## 6. Getting Started (Local Development)
 
-### Cost and token figures
+### Prerequisites
+- Python 3.11+
+- Node.js 20+
+- Docker & Docker Compose (for PostgreSQL 16 and Redis 7)
 
-Provider-reported token counts are used when the provider returns them. Otherwise tokens are estimated (`len/4`) and the row is flagged `usage_estimated`. **Streaming usage is always estimated.** Prices come from a static table in `backend/app/pricing.py` and may not match current provider pricing.
-
-## Quick start (Docker)
-
+### 1. Configure Environment
 ```bash
-cp .env.example .env          # set JWT_SECRET and CREDENTIAL_ENCRYPTION_KEY (openssl rand -hex 32)
-docker compose up --build
+cp .env.example .env
 ```
-UI `http://localhost:5174` · API docs `http://localhost:8002/docs`. Add provider keys in the UI under **Providers** (or `GROQ_API_KEY` in `.env` as an operator-wide default).
+Update `.env` with local values if needed (never commit `.env`).
 
-## Quick start (local development)
-
+### 2. Start PostgreSQL & Redis (Docker Compose Dev)
 ```bash
-docker compose up -d postgres redis                 # Postgres :5434, Redis :6381
-cd backend && python3.11 -m venv .venv && ./.venv/bin/pip install -r requirements.txt
-./.venv/bin/uvicorn app.main:app --reload --port 8002
-cd ../frontend && npm install && npm run dev        # http://localhost:5174
+docker compose up -d postgres redis
 ```
-Migrations in `backend/migrations/` apply automatically at startup (advisory-locked, tracked in `schema_migrations`).
 
-## Tests
-
+### 3. Run Backend
 ```bash
 cd backend
-pytest tests --ignore=tests/integration             # unit tests: in-memory repository, no services
-
-# Integration tests: real PostgreSQL + Redis + a local stub provider.
-# Use a THROWAWAY database: the tests write data and flush the Redis db.
-AEGIS_INTEGRATION=1 \
-DATABASE_URL=postgresql://aegis:aegis_dev_pass@localhost:5434/aegis_test \
-REDIS_URL=redis://localhost:6381/15 pytest tests/integration -v
-
-cd ../frontend && npm ci && npm run build
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+DATABASE_URL=postgresql://aegis:aegis_dev_pass@localhost:5434/aegisgate \
+REDIS_URL=redis://localhost:6381/0 \
+.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8002 --reload
 ```
 
-## API example
+### 4. Run Frontend
+```bash
+cd frontend
+npm ci
+npm run dev
+```
+Open `http://localhost:5174` (Vite proxies `/api`, `/v1`, `/health`, `/ready`, and `/metrics` to `http://localhost:8002`).
+
+---
+
+## 7. Docker Deployment
+
+- **Development (`docker-compose.yml` + `docker-compose.override.yml`):**
+  ```bash
+  docker compose up -d --build
+  ```
+- **Production (`docker-compose.yml` + `docker-compose.prod.yml`):**
+  `docker-compose.prod.yml` omits `docker-compose.override.yml`, keeps PostgreSQL and Redis on a private internal bridge network with zero published host ports, enforces Redis authentication and AOF persistence, and exposes only Caddy on ports `80` and `443`.
+  ```bash
+  docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
+  ```
+
+---
+
+## 8. Configuration
+
+See [.env.example](file:///Users/vanshikachauhan/Desktop/AI_ENGINEER/aegisgate-release/.env.example) for the full template. Key variables:
+
+| Variable | Purpose | Production Requirement |
+|---|---|---|
+| `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB` | PostgreSQL credentials | Required |
+| `REDIS_PASSWORD` | Redis `requirepass` password | Required |
+| `JWT_SECRET` | JWT signing secret | Required (`>= 32` random chars) |
+| `CREDENTIAL_ENCRYPTION_KEY` | Symmetric key for provider credentials | Required (`>= 32` random chars) |
+| `METRICS_TOKEN` | Bearer token protecting `GET /metrics` | Required |
+| `AEGIS_DOMAIN` | Public domain for Caddy TLS | Required |
+| `CORS_ORIGINS` | Comma-separated allowed browser origins | Required (e.g. `https://gateway.example.com`) |
+| `TRUSTED_PROXIES` | CIDRs allowed to supply `X-Forwarded-For` | Defaults to Docker internal CIDRs |
+| `OPENAI_API_KEY`, `GROQ_API_KEY`, `OLLAMA_BASE_URL` | Optional operator-level provider defaults | Optional (can configure per workspace) |
+| `CACHE_SIMILARITY_ENABLED`, `CACHE_HASH_PROMPTS_ONLY` | Cache matching & prompt-hashing privacy controls | `false` by default |
+
+---
+
+## 9. API & SDK Usage
+
+### OpenAI-Compatible Python Client
+```python
+from openai import OpenAI
+
+client = OpenAI(
+    base_url="https://your-gateway-domain/v1",
+    api_key="ag_live_your_app_key",
+)
+resp = client.chat.completions.create(
+    model="auto",
+    messages=[{"role": "user", "content": "Summarize AegisGate routing."}],
+)
+print(resp.choices[0].message.content)
+```
+
+### Native AegisGate SDKs
+- **Python (`sdks/python/`):** `AegisGateClient` / `AsyncAegisGateClient` with `chat_completions`, `stream_chat_completions`, `render_prompt`, and `get_trace`.
+- **TypeScript/JS (`sdks/typescript/`):** `AegisGateClient` with `chatCompletions`, `renderPrompt`, and `getTrace`.
+
+---
+
+## 10. Security
+
+- **Authentication & Sessions:** Password hashing, account + IP login throttling, TOTP MFA with hashed single-use recovery codes, and revocable session tracking (`revoked_tokens`).
+- **Cookie & CSRF Protection:** Browser control-plane sessions use `HttpOnly` cookies with `Origin`/`Referer` validation against `CORS_ORIGINS` on state-changing routes.
+- **API Keys & Workspaces:** Application API keys (`ag_live_...`) are stored as SHA-256 hashes in `api_keys` with scopes and expiration. Control-plane routes enforce workspace membership and RBAC (`owner`, `admin`, `developer`, `viewer`).
+- **Provider & Output Safety:** Stored provider keys are encrypted at rest; global operator keys are never sent to custom workspace `base_url` endpoints; outbound provider URLs undergo connect-time SSRF validation; `StreamingSanitizer` redacts PII and secrets across SSE chunk boundaries.
+
+---
+
+## 11. Testing
 
 ```bash
-# 1. register, create an application and a key (JWT from register/login)
-TOKEN=$(curl -s localhost:8002/api/auth/register -H 'Content-Type: application/json' \
-  -d '{"email":"me@example.com","password":"a-long-password"}' | jq -r .access_token)
-curl -s localhost:8002/api/tenants -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  -d '{"name":"support-bot"}'                       # → raw_api_key shown once
+# 1. Backend unit & security suite
+cd backend && .venv/bin/pytest -q tests --ignore=tests/integration
 
-# 2. store a provider key for the workspace and test it
-curl -s localhost:8002/api/providers/credentials -H "Authorization: Bearer $TOKEN" \
-  -H 'Content-Type: application/json' -d "{\"provider\":\"groq\",\"api_key\":\"$GROQ_API_KEY\"}"
-curl -s -X POST localhost:8002/api/providers/groq/test -H "Authorization: Bearer $TOKEN"
+# 2. Live PostgreSQL + Redis integration suite (requires running Postgres & Redis)
+cd backend && AEGIS_INTEGRATION=1 \
+  DATABASE_URL=postgresql://aegis:aegis_dev_pass@localhost:5434/aegisgate \
+  REDIS_URL=redis://localhost:6381/0 \
+  .venv/bin/pytest -q tests/integration
 
-# 3. call the gateway like any OpenAI-compatible endpoint
-curl -s localhost:8002/v1/chat/completions -H "X-API-Key: $AEGIS_API_KEY" -H 'Content-Type: application/json' \
-  -d '{"model":"auto","messages":[{"role":"user","content":"Hello"}]}'
+# 3. Frontend production build
+cd frontend && npm run build
+
+# 4. Production Compose isolation check
+python3 scripts/check_compose_prod.py
 ```
-The response includes an `aegis` block: provider, cost, latency, cache hit, whether usage was estimated.
 
-## Verification status
-
-### Implemented
-- Gateway, auth, RBAC, workspace-scoped API keys, atomic budget reservation, exact-match cache, and FinOps HITL approval.
-- Production Compose port/network isolation (`docker-compose.yml` + `docker-compose.prod.yml` with `aegis-internal` network and `docker-compose.override.yml` for dev ports).
-- Mandatory Redis authentication (`--requirepass` + AOF `--appendonly yes`) and `validate_security_config()` checks for `JWT_SECRET`, `CREDENTIAL_ENCRYPTION_KEY`, `METRICS_TOKEN`, `DATABASE_URL`, and `REDIS_URL`.
-- Caddy TLS reverse proxy (`proxy/Caddyfile`, `docs/DEPLOYMENT_TLS.md`) with HSTS, `X-Content-Type-Options`, `Referrer-Policy`, CSP, and `frame-ancestors 'none'` (prepared, not deployed).
-- Connect-time provider URL validation, DNS IP pinning (`app/url_guard.py`), and disabled redirects (`follow_redirects=False` + 3xx rejection).
-- Account-based login/register throttling (SHA-256 email hash) and `TRUSTED_PROXIES` `X-Forwarded-For` parsing.
-- Origin/Referer CSRF validation against `CORS_ORIGINS` for state-changing cookie-authenticated requests.
-- FastMCP tool `workspace_id` requirement and `tenant_id` ownership verification (`app/mcp_server.py`).
-- Non-root backend (`appuser`) and frontend (`nginx:8080`) Dockerfiles, pinned `backend/requirements.txt`, container resource limits, and CI supply-chain checks (`gitleaks`, `pip-audit`, `npm audit`, `check_compose_prod.py`).
-- Explicit model registry (`app/model_registry.py`) rejecting unknown models and oversized `max_tokens`/context with HTTP 400, flagging workspace-registered `ollama/*` models as `price_known=false`, and bounding Prometheus `model`/`provider` labels.
-- Configurable per-tenant `fallback_chain`, `gateway_attempts` table (`migrations/009_run2_routing_attempts_lifecycle.sql`), routing/fallback decision metadata, classified error handling (`400`/`401`/`403`/`404`/`429`/timeout), and no mid-stream provider switching.
-- Shared Redis Lua circuit breaker (`app/circuit_breaker.py`) with `SET NX` single-probe `HALF_OPEN` lock and local fallback metric/warning.
-- Durable request lifecycle (`reserved` -> `submitted` -> `completed`/`failed` -> `reconciled`) with idempotent reconciliation sweeper (`app/sweeper.py` background loop + CLI) and Request Explorer detail view (`RedesignViews.jsx`).
-- Per-workspace data retention (`retention_enabled` / `retention_days`, advisory-locked cleanup preserving financial cost/token rows and today's rows), Redis/local cache purge + `CACHE_HASH_PROMPTS_ONLY` + `log_preview=false` no-prompt-in-Redis guarantee, and partial-failure reporting.
-- FinOps stale-state protection (`status='stale'` + 409 diff on policy drift), pending-recommendation deduplication, and data-derived per-model token savings estimates (dollar estimate withheld below 50 requests).
-- Bounded Prometheus metrics (`ops/prometheus.yml`, `ops/alerts.yml`), PostgreSQL `statement_timeout=15000`, and backup/restore guide (`docs/BACKUP_RESTORE.md`).
-
-### Automated-test verified
-- 71 backend unit tests (`pytest`) including 43 original tests, 19 Run 1 tests, 5 Run 2 tests, and 4 Run 3 tests.
-- 24 backend integration tests (`AEGIS_INTEGRATION=1 pytest tests/integration`) against real PostgreSQL 16 and Redis 7.
-- Migration 010 fresh (`001..010`) and upgrade (`001..009` + legacy tenant -> `010`) checks, plus real `pg_dump` / `pg_restore` round-trip.
-- Production Compose merge isolation check (`python3 scripts/check_compose_prod.py`).
-- Ephemeral `redis:7-alpine --requirepass` authentication enforcement test.
-- Frontend production build (`npm run build`) and `npm audit` report (2 dev-only Vite/esbuild findings; no safe non-major upgrade).
-
-### Live verified
-- **Not live-deployed.** Live Groq / OpenAI / Ollama provider calls, live TLS certificate issuance, `gitleaks`, and `pip-audit` were not executed locally (no live credentials; `gitleaks`/`pip-audit` run in CI).
-
-### Mocked
-- Provider HTTP/streaming integration tests run against a local stub OpenAI-compatible server.
-- DNS-rebinding (`socket.getaddrinfo`) and 302 redirect (`httpx.Response`) unit tests use mocked resolver/client.
-
-### Not implemented (out of scope)
-- MFA, email verification, password reset, Grafana dashboards, provider billing-API reconciliation, embedding-based semantic cache, Kubernetes, new agents.
-
-Details: [docs/AEGISGATE_E2E_TEST_REPORT.md](docs/AEGISGATE_E2E_TEST_REPORT.md), [docs/DEPLOYMENT_TLS.md](docs/DEPLOYMENT_TLS.md), and [docs/ARCHITECTURE_AND_INTERVIEW_GUIDE.md](docs/ARCHITECTURE_AND_INTERVIEW_GUIDE.md).
-
-## Known limitations
-
-- **No live provider verification yet.** Run the provider test in the UI with a real key before demoing.
-- **Cache is exact-match by default.** `CACHE_SIMILARITY_ENABLED=true` adds lexical similarity over hashed words/trigrams. It is not an embedding model and can return a wrong answer for prompts that differ by one word (e.g. "safe" vs "unsafe"). Only use it for low-stakes FAQ traffic.
-- **Duplicate upstream charges are possible.** When an upstream request times out after being sent, AegisGate marks `possible_duplicate=true`. If `fallback_on_timeout` is enabled in the tenant policy, falling back to a second provider can incur a duplicate upstream charge if the first provider eventually completed the request. A failed request releases its reservation even if the provider billed it.
-- **Estimates:** streaming usage, reservation sizing (`len/4` plus `max_tokens`) and the price table are approximate.
-- **Budget scope:** daily boundary is the database server's midnight. Concurrency safety is tested on one database; no multi-region story.
-- **FinOps:** savings % is a rule-of-thumb estimate, not a measurement. "Success rate" is gateway reliability, not answer quality. Telemetry is all-time, not windowed. With no traffic the advisor proposes no change. The optional Groq call uses the operator's `GROQ_API_KEY` (not workspace keys) and receives telemetry with prompt text removed.
-- **Human-in-the-loop is database-backed, not a LangGraph interrupt/resume.** The graph ends after storing the proposal; approval is a separate transaction. Pending recommendations survive restarts. There is no durable LangGraph checkpointer.
-- **Sync database calls inside async handlers** limit per-process concurrency. Provider circuit state and the local cache fallback are per-process (not shared across replicas).
-- **Guardrails are regex heuristics**, not a complete defence. System-role messages are trusted and not scanned. No output filtering.
-- **Legacy data:** migration 008 puts pre-workspace tenants in an ownerless "Legacy Workspace"; their keys keep working but no UI user can manage them.
-- **Operational:** `/metrics` is process-wide (token-only in production). No backups or secret manager included. The landing-page pricing tiers are illustrative.
-
-## Tech stack
-Python 3.11, FastAPI, psycopg 3, PostgreSQL 16, Redis 7, LangGraph, FastMCP, httpx, Prometheus client · React 18, Vite 5, nginx · GitHub Actions (unit + integration tests with Postgres/Redis services, frontend build, compose validation).
+### Verification Scope & Limitations
+- Automated backend unit tests, live PostgreSQL 16 / Redis 7 integration tests (using local stub HTTP providers), TypeScript SDK checks, frontend production build, and interactive Chrome browser UI checks have been executed locally.
+- Live external LLM provider calls (`OpenAI`, `Groq`) require valid provider API keys in your environment and are not executed in CI.
+- Production email delivery (`SMTP_HOST` / `EMAIL_DELIVERY_CONFIGURED`) is not bundled; non-production environments return `dev_token` for verification/reset flows.
